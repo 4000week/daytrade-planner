@@ -1,0 +1,6 @@
+# 執行期依賴（不含任何券商下單 SDK）
+requests>=2.31
+yfinance>=0.2.40
+tzdata>=2024.1
+# 測試
+pytest>=8

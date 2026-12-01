@@ -1,0 +1,43 @@
+# 祕密資訊（絕對不可進版本控制）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# 執行期資料庫與資料
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite*
+data/
+backups/
+
+# 日誌
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+
+# 回放測試輸出
+replay-output/
+
+# 編輯器與系統
+.DS_Store
+.idea/
+.vscode/
+
+# 本機工作暫存
+.work/

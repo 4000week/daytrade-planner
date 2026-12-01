@@ -1,0 +1,280 @@
+"""Market data service used by jobs: combines providers with fallbacks, look-ahead
+cutoffs and raw-response snapshots. Missing API keys -> adapter disabled -> fallback."""
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+from daytrade import calendar as cal
+from daytrade import config as cfg
+from daytrade.db import store
+from daytrade.money import D
+from daytrade.providers.alpaca import AlpacaDataProvider
+from daytrade.providers.base import ProviderError, bars_before, daily_before
+from daytrade.providers.finnhub import FinnhubProvider
+from daytrade.providers.fugle import FugleProvider
+from daytrade.providers.twse import TwseProvider
+from daytrade.providers.yf import YFinanceProvider
+from daytrade.tw.screener import TwScreenInput
+from daytrade.types import Alert, Bar, DailyBar
+from daytrade.us.screener import UsSymbolInput
+
+
+class RawCache:
+    """raw_source_snapshot-backed cache for non-bar responses."""
+
+    def __init__(self, conn, now_fn):
+        self.conn = conn
+        self.now_fn = now_fn
+
+    def get(self, provider: str, dataset: str, as_of: str):
+        r = self.conn.execute("SELECT payload FROM raw_source_snapshot WHERE provider=? AND dataset=? AND as_of=?"
+                              " ORDER BY fetched_at DESC LIMIT 1", (provider, dataset, as_of)).fetchone()
+        return None if r is None else json.loads(r[0])
+
+    def put(self, provider: str, dataset: str, as_of: str, payload) -> None:
+        h = store.content_hash(payload)
+        now_s = store.iso(self.now_fn())
+        self.conn.execute(
+            "INSERT INTO raw_source_snapshot (snapshot_id, provider, dataset, as_of, content_hash, payload, fetched_at,"
+            " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING",
+            (f"{provider}:{dataset}:{as_of}:{h[:16]}", provider, dataset, as_of, h,
+             json.dumps(payload, ensure_ascii=False), now_s, now_s, now_s))
+
+
+class LiveMarketData:
+    def __init__(self, conn=None, twse: TwseProvider | None = None, yfp: YFinanceProvider | None = None,
+                 fugle: FugleProvider | None = None, finnhub: FinnhubProvider | None = None,
+                 alpaca: AlpacaDataProvider | None = None, now_fn=None, today: str | None = None):
+        self.now_fn = now_fn or (lambda: datetime.now(cal.TAIPEI))
+        raw = RawCache(conn, self.now_fn) if conn is not None else None
+        self.twse = twse or TwseProvider(raw=raw, today=today)
+        self.yf = yfp or YFinanceProvider()
+        self.fugle = fugle or FugleProvider()
+        self.finnhub = finnhub or FinnhubProvider()
+        self.alpaca = alpaca or AlpacaDataProvider()
+        self._pm: dict[str, list[Bar]] = {}
+        self._daily: dict[tuple, list[DailyBar]] = {}
+        self.log: list[str] = []
+
+    def provider_status(self) -> dict:
+        return {"twse": "已啟用", "yfinance": "已啟用", "fugle": self.fugle.status(),
+                "finnhub": self.finnhub.status(), "alpaca": self.alpaca.status()}
+
+    # ------------------------------------------------------------ TW
+    def tw_screen_input(self, trade_date: str, cutoff: datetime, params: dict) -> TwScreenInput:
+        def safe(fn, label):
+            try:
+                return fn()
+            except ProviderError as exc:
+                self.log.append(f"{label}: {exc}")
+                return None
+        hist_names = safe(lambda: self.twse.history(trade_date, 21), "history")
+        if hist_names is None:
+            return TwScreenInput(trade_date, {}, {}, None)
+        hist, names, used = hist_names
+        hist = {s: daily_before(b, trade_date) for s, b in hist.items()}  # look-ahead guard
+        dt = safe(lambda: self.twse.daytrade_list(trade_date), "TWTB4U")
+        t86_dates = used[:3]
+        t86 = {}
+        for d in t86_dates:
+            r = safe(lambda d=d: self.twse.t86(d), f"T86 {d}")
+            if r is not None:
+                t86[d] = r
+        return TwScreenInput(
+            trade_date=trade_date, history=hist, names=names,
+            daytrade_set=None if dt is None else dt[0], daytrade_suspended=set() if dt is None else dt[1],
+            punish_set=safe(lambda: self.twse.punish_set(trade_date), "punish"),
+            notice_set=safe(lambda: self.twse.notice_set(trade_date), "notice"),
+            exright_set=safe(lambda: self.twse.exright_set(trade_date), "exright"),
+            groups=safe(self.twse.industry, "industry"),
+            t86=t86 if len(t86) == len(t86_dates) else None, t86_dates=t86_dates)
+
+    # ------------------------------------------------------------ US
+    def _us_daily(self, symbol: str, trade_date: str) -> list[DailyBar]:
+        key = (symbol, trade_date)
+        if key not in self._daily:
+            start = (date.fromisoformat(trade_date) - timedelta(days=50)).isoformat()
+            self._daily[key] = daily_before(self.yf.daily("US", symbol, start, trade_date), trade_date)
+        return self._daily[key]
+
+    def _premarket(self, symbol: str, trade_date: str, cutoff: datetime) -> list[Bar]:
+        if (symbol, trade_date) not in self._pm:
+            bars: list[Bar] = []
+            if self.alpaca.is_enabled():  # Alpaca reports extended-hours volume; yfinance often shows 0
+                try:
+                    bars = self.alpaca.intraday(symbol, trade_date, "1Min")
+                except ProviderError as exc:
+                    self.log.append(f"alpaca premarket {symbol}: {exc}")
+            if not bars:
+                try:
+                    bars = self.yf.intraday("US", symbol, trade_date, "1m", prepost=True)
+                except ProviderError as exc:
+                    self.log.append(f"premarket {symbol}: {exc}")
+            self._pm[(symbol, trade_date)] = bars
+        bars = self._pm.get((symbol, trade_date), [])
+        return bars_before(bars, cutoff)  # look-ahead guard
+
+    def _catalyst(self, symbol: str, trade_date: str, cutoff: datetime, params: dict) -> tuple[str, bool, str]:
+        kws = [k.lower() for k in params["us"]["catalyst_keywords"]]
+        prev = cal.prev_trading_day("US", trade_date)
+        win_start = cal.local_dt("US", prev, "16:00")
+        news, covered, earnings_known, strong, detail = [], False, False, False, ""
+        if self.finnhub.is_enabled():
+            try:
+                news = self.finnhub.company_news(symbol, prev.isoformat(), trade_date)
+                covered = True
+                for e in self.finnhub.earnings(symbol, prev.isoformat(), trade_date):
+                    hour = (e.get("hour") or "").lower()
+                    if (e.get("date") == prev.isoformat() and hour in ("amc", "")) or \
+                            (e.get("date") == trade_date and hour in ("bmo", "")):
+                        strong, detail = True, "財報公布"
+                earnings_known = True
+            except ProviderError as exc:
+                self.log.append(f"finnhub {symbol}: {exc}")
+        if not earnings_known:
+            try:
+                eds = self.yf.earnings_dates(symbol)
+                if eds:
+                    earnings_known = True
+                    for ed in eds:
+                        if win_start <= ed.astimezone(cal.NEW_YORK) < cutoff:
+                            strong, detail = True, "財報公布"
+            except ProviderError:
+                pass
+        if not covered:
+            try:
+                yn = self.yf.news(symbol)
+                times = [n["published"] for n in yn if n["published"] is not None]
+                if times and min(times) <= win_start:
+                    covered = True
+                news = yn
+            except ProviderError:
+                pass
+        for n in news:
+            when = n.get("published")
+            if when is None or not (win_start <= when < cutoff):
+                continue
+            title = (n.get("title") or "").lower()
+            if any(k in title for k in kws):
+                hit = next(k for k in kws if k in title)
+                if "upgrade" in hit or "beat" in hit or "guidance" in hit or "target" in hit:
+                    strong = True
+                detail = detail or f"新聞關鍵字「{hit}」"
+                return "yes", strong, detail
+        if strong:
+            return "yes", True, detail
+        if earnings_known and covered:
+            return "no", False, ""
+        return "unavailable", False, ""
+
+    def us_screen_symbols(self, trade_date: str, cutoff: datetime, params: dict) -> tuple[list[UsSymbolInput], list[Alert]]:
+        us = params["us"]
+        out, al = [], []
+        for sym in us["seed_universe"]:
+            s = UsSymbolInput(symbol=sym)
+            try:
+                s.daily = self._us_daily(sym, trade_date)
+            except ProviderError as exc:
+                self.log.append(f"daily {sym}: {exc}")
+                out.append(s)
+                continue
+            # cheap daily pre-filter before costly calls (price, liquidity)
+            if len(s.daily) >= 20:
+                prev = s.daily[0].close
+                adv = sum(Decimal(b.volume or 0) for b in s.daily[:20]) / 20
+                if not (D(us["price_min"]) <= prev <= D(us["price_max"])) or adv < D(us["adv20_min"]):
+                    s.name = sym
+                    s.catalyst = "not_evaluated"
+                    out.append(s)
+                    continue
+            s.premarket = self._premarket(sym, trade_date, cutoff)
+            pm = [b for b in s.premarket]
+            if s.daily and pm:
+                ch = pm[-1].close / s.daily[0].close - 1
+                worth = D(us["premarket_change_min"]) <= ch <= D(us["premarket_change_max"])
+            else:
+                worth = False
+            if not worth:
+                s.catalyst = "not_evaluated"
+            if worth:
+                try:
+                    info = self.yf.info(sym)
+                    s.name, s.market_cap, s.sector, s.quote_type = info["name"], info["market_cap"], info["sector"], info["quote_type"]
+                except ProviderError as exc:
+                    self.log.append(f"info {sym}: {exc}")
+                s.catalyst, s.catalyst_strong, s.catalyst_detail = self._catalyst(sym, trade_date, cutoff, params)
+                try:
+                    s.ex_div_or_split = self.yf.actions_on("US", sym, trade_date)
+                except ProviderError:
+                    pass
+            out.append(s)
+        if not self.finnhub.is_enabled():
+            al.append(Alert("info", "PROVIDER_DISABLED", "Finnhub 未啟用，美股催化劑改用 yfinance 財報日與新聞關鍵字判斷。"))
+        return out, al
+
+    # ------------------------------------------------------------ both
+    def intraday(self, market: str, symbol: str, d: str, interval: str) -> tuple[str, list[Bar]]:
+        if market == "TW" and self.fugle.is_enabled():
+            try:
+                bars = self.fugle.candles(symbol, d, "1" if interval == "1m" else "5",
+                                          today=self.now_fn().astimezone(cal.TAIPEI).date().isoformat())
+                if bars:
+                    return "fugle", bars
+            except ProviderError as exc:
+                self.log.append(f"fugle {symbol}: {exc}")
+        try:
+            bars = self.yf.intraday(market, symbol, d, interval)
+            if bars:
+                return "yfinance", bars
+        except ProviderError as exc:
+            self.log.append(f"yfinance {symbol} {interval}: {exc}")
+        if market == "US" and self.alpaca.is_enabled():
+            bars = self.alpaca.intraday(symbol, d, "1Min" if interval == "1m" else "5Min")
+            return "alpaca", bars
+        return "none", []
+
+    def official_daily(self, market: str, symbol: str, d: str) -> tuple[str, DailyBar | None]:
+        if market == "TW":
+            try:
+                b = self.twse.official_daily(symbol, d)
+                if b is not None:
+                    return "twse", b
+            except ProviderError as exc:
+                self.log.append(f"twse official {symbol}: {exc}")
+        nxt = (date.fromisoformat(d) + timedelta(days=1)).isoformat()
+        rows = [b for b in self.yf.daily(market, symbol, d, nxt) if b.date == d]
+        if rows:
+            return "yfinance", rows[0]
+        if market == "US" and self.alpaca.is_enabled():
+            return "alpaca", self.alpaca.daily(symbol, d)
+        return "none", None
+
+    def engine_ref(self, market: str, symbol: str, trade_date: str, cutoff: datetime) -> dict | None:
+        prev_d = cal.prev_trading_day(market, trade_date).isoformat()
+        prev_close, name = None, ""
+        if market == "TW":
+            try:
+                q = self.twse.daily_quotes(prev_d)
+                if q and symbol in q:
+                    prev_close, name = q[symbol][0].close, q[symbol][1]
+            except ProviderError as exc:
+                self.log.append(f"twse prev {symbol}: {exc}")
+        if prev_close is None:
+            try:
+                start = (date.fromisoformat(trade_date) - timedelta(days=10)).isoformat()
+                rows = daily_before(self.yf.daily(market, symbol, start, trade_date), trade_date)
+                if rows:
+                    prev_close = rows[0].close
+            except ProviderError as exc:
+                self.log.append(f"yf prev {symbol}: {exc}")
+        if prev_close is None:
+            return None
+        ref = prev_close
+        if market == "US":
+            pm = self._premarket(symbol, trade_date, cutoff)
+            pm = [b for b in pm if b.start >= cal.local_dt("US", trade_date, "04:00")]
+            if pm:
+                ref = pm[-1].close
+        return {"prev_close": prev_close, "ref_price": ref, "name": name}
