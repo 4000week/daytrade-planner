@@ -1,6 +1,6 @@
 # 台美股無盯盤當沖紙上模擬（Phase 1）
 
-本專案依 `spec.md`（v1.1.0）實作「台美股無盯盤當沖規則」的**紙上模擬＋盤後真實行情對帳**系統。系統**永遠是紙上模擬**：不連券商、不下單、程式碼與依賴清單沒有任何券商下單 SDK；Fugle、Finnhub、Alpaca 只以 `requests` 呼叫唯讀行情 API。
+本專案依 `spec.md`（v1.1.0）實作「台美股無盯盤當沖規則」的**紙上模擬＋盤後真實行情對帳**系統。系統**永遠是紙上模擬**：不連券商、不下單、程式碼與相依套件清單沒有任何券商下單 SDK；Fugle、Finnhub、Alpaca 只以 `requests` 呼叫唯讀行情 API。
 
 > **排程尚未啟用。** Phase 1 只提供各工作的進入點（CLI）與排程定義（`src/daytrade/scheduler.py`），不會建立 cron、systemd 或任何常駐程式。正式上線排程需另經核准。
 
@@ -49,7 +49,7 @@ $PY run-job --market ALL --job weekly --dry-run         # 週報預覽
 $PY notify --dry-run                                    # 預覽外送匣中所有待送推播
 $PY notify --retry-failed                               # 修正設定後重送失敗推播
 $PY recompute-from --market TW --date 2026-12-07        # 從某日起重算（先自動備份資料庫）
-$PY review --order-id US:2026-12-07:AAA --sell-price 100.00 --reviewer 美股情報員 --note "停牌前最後成交價"
+$PY review --order-id US:2026-12-07:AAA --sell-price 100.00 --reviewer 美股情報員 --note "暫停交易前最後成交價"
 $PY replay --days 7 --dry-run                           # 近 7 天真實 1 分 K 回放
 ```
 
@@ -70,7 +70,7 @@ $PY replay --days 7 --dry-run                           # 近 7 天真實 1 分 
 - 資金：台股 NT$1,000,000、美股 US$30,000，各自獨立每日複利；台股不足 2 檔空手，美股 1 檔半倉（50%）、2 檔各 50%、3 檔各 1/3、0 檔空手。
 - 主帳一律保守成本（台股來回 0.40%、美股 0.15%），細算成本（台股手續費 3 折）並列對照。
 - 對帳：1 分 K → 5 分 K → 日線保守降級；嚴格穿價；同根分 K 不同時認列買賣；收盤出場用官方收盤價。
-- 台股評分完整依 `input-tw-scoring.md`（`strategy_config.params_json` 的 `tw.scoring`，數值以字串存）；啟動時校驗權重和為 1.00。
+- 台股評分完整依 `input-tw-scoring.md`（`strategy_config.params_json` 的 `tw.scoring`，數值以字串存）；啟動時驗證權重和為 1.00。
 - 驗證門檻：過關判定只看 P1–P5；P6 左尾比照常計算，但僅供參考（`reference_only: true`）。系統**不設結束日期**，第 20／40／60 個交易日及之後每 20 個交易日為檢查節點，任何判定結果都不會讓系統停止。
 - Telegram：每則訊息必帶 `message_thread_id`；美股盤後一律靜音；台北 00:00–07:30 靜音；超過 4,096 字自動分段「（1／2）」；外送匣以 `dedupe_key` 確保只送一次。
 
@@ -87,7 +87,7 @@ $PY replay --days 7 --dry-run                           # 近 7 天真實 1 分 
 ```
 src/daytrade/
   cli.py, __main__.py        指令列進入點
-  config.py                  策略參數預設值、Decimal 載入、校驗
+  config.py                  策略參數預設值、Decimal 載入、驗證
   env.py                     .env 載入（只填未設定的變數）與遮蔽
   money.py, types.py         Decimal 工具、資料型別
   calendar.py                台股休市日、NYSE 休市與半日市、時區工具

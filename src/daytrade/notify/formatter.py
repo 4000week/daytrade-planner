@@ -20,7 +20,7 @@ FLAG_ZH = {
     "AMBIGUOUS_CONSERVATIVE": "日線無法判斷先後，保守改判收盤出場",
     "LIMIT_DOWN_LOCK": "收盤鎖跌停（實盤可能無法平倉）",
     "TARGET_AT_LIMIT_UP": "目標價被漲停價截斷",
-    "HALT_ANOMALY": "收盤時停牌",
+    "HALT_ANOMALY": "收盤時暫停交易",
     "CLOSE_MISMATCH": "分 K 收盤與官方收盤價不一致",
     "DATA_REVISED": "原始行情已修訂",
     "HOLIDAY_CANCELLED": "臨時休市，掛單取消",
@@ -208,7 +208,7 @@ def weekly_message(week_label: str, sections: list[dict]) -> NotificationMessage
             lines.append("淨值曲線：" + " → ".join(fmt_money(x, cur) for x in s["curve"]))
         lines.append(f"逆向選擇檢查：已成交群開盤買收盤賣平均 {fmt_pct(s.get('filled_oc')) if s.get('filled_oc') is not None else '—'}"
                      f"｜未成交群 {fmt_pct(s.get('nofill_cf')) if s.get('nofill_cf') is not None else '—'}")
-        lines.append(f"異常：跌停鎖死 {s['limit_down']}｜停牌 {s['halt']}｜日線備援 {s['fallback_daily']}"
+        lines.append(f"異常：跌停鎖死 {s['limit_down']}｜暫停交易 {s['halt']}｜日線備援 {s['fallback_daily']}"
                      f"｜收盤價不一致 {s['close_mismatch']}")
         if s.get("gate_detail"):
             lines += _gate_lines(s["market"], {}, s.get("gate_status", "collecting"), s["gate_detail"])
