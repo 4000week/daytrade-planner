@@ -43,6 +43,7 @@ class HttpClient:
         h = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         h.update(headers or {})
         self.last_status = None
+        self.last_body = ""
         for attempt in range(1, self.max_attempts + 1):
             if self.limiter:
                 self.limiter.wait()
@@ -52,6 +53,8 @@ class HttpClient:
                 if r.status_code == 200 and r.content.strip():
                     return r.json()
                 err = f"HTTP {r.status_code}, {len(r.content)} bytes"
+                # short, redacted body excerpt kept only for error classification (e.g. SIP 403)
+                self.last_body = safe_error(r.content[:300].decode("utf-8", "replace"), headers)
                 if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
                     break
             except (requests.RequestException, ValueError) as exc:

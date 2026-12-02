@@ -3,6 +3,7 @@ cutoffs and raw-response snapshots. Missing API keys -> adapter disabled -> fall
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -10,7 +11,7 @@ from daytrade import calendar as cal
 from daytrade import config as cfg
 from daytrade.db import store
 from daytrade.money import D
-from daytrade.providers.alpaca import AlpacaDataProvider
+from daytrade.providers.alpaca import AlpacaDataProvider, SipUnavailable
 from daytrade.providers.base import ProviderError, bars_before, daily_before
 from daytrade.providers.finnhub import FinnhubProvider
 from daytrade.providers.fugle import FugleProvider
@@ -19,6 +20,13 @@ from daytrade.providers.yf import YFinanceProvider
 from daytrade.tw.screener import TwScreenInput
 from daytrade.types import Alert, Bar, DailyBar
 from daytrade.us.screener import UsSymbolInput
+
+
+@dataclass(frozen=True)
+class PremarketData:
+    bars: list[Bar]
+    volume_source: str                     # sip | sip+iex | iex | none
+    volume_covered_until: datetime | None  # end of full-market (SIP) coverage, or IEX end if IEX only
 
 
 class RawCache:
@@ -54,7 +62,7 @@ class LiveMarketData:
         self.fugle = fugle or FugleProvider()
         self.finnhub = finnhub or FinnhubProvider()
         self.alpaca = alpaca or AlpacaDataProvider()
-        self._pm: dict[str, list[Bar]] = {}
+        self._pm: dict[tuple, PremarketData] = {}
         self._daily: dict[tuple, list[DailyBar]] = {}
         self.log: list[str] = []
 
@@ -100,21 +108,63 @@ class LiveMarketData:
         return self._daily[key]
 
     def _premarket(self, symbol: str, trade_date: str, cutoff: datetime) -> list[Bar]:
-        if (symbol, trade_date) not in self._pm:
-            bars: list[Bar] = []
-            if self.alpaca.is_enabled():  # Alpaca reports extended-hours volume; yfinance often shows 0
+        return self._premarket_data(symbol, trade_date, cutoff).bars
+
+    def _premarket_data(self, symbol: str, trade_date: str, cutoff: datetime) -> PremarketData:
+        """Pre-market 1-minute bars merged by minute with priority SIP > IEX > yfinance.
+
+        - Alpaca SIP (full market, free plan delayed 15 min): end = min(cutoff, now_utc - 16 min).
+        - Alpaca IEX (real time, sparse): only fills minutes at/after the SIP coverage end, so the
+          same minute is never counted twice. SIP + IEX is a LOWER bound of full-market volume.
+        - yfinance prepost 1m: price only; its volume is forced to 0 (always 0 upstream anyway).
+        volume_source: sip | sip+iex | iex | none (none = neither SIP nor IEX responded = unknown)."""
+        key = (symbol, trade_date, cutoff)
+        if key not in self._pm:
+            sip_ok = iex_ok = False
+            sip_end = None
+            sip_bars: list[Bar] = []
+            iex_bars: list[Bar] = []
+            iex_end = None
+            if self.alpaca.is_enabled():
                 try:
-                    bars = self.alpaca.intraday(symbol, trade_date, "1Min")
+                    sip_bars, sip_end = self.alpaca.intraday_window(symbol, trade_date, "1Min", feed="sip", end=cutoff)
+                    sip_ok = True
+                except SipUnavailable as exc:
+                    self.log.append(f"alpaca sip {symbol}: {exc}（改用 IEX）")
                 except ProviderError as exc:
-                    self.log.append(f"alpaca premarket {symbol}: {exc}")
-            if not bars:
-                try:
-                    bars = self.yf.intraday("US", symbol, trade_date, "1m", prepost=True)
+                    self.log.append(f"alpaca sip {symbol}: {exc}")
+                if not sip_ok or sip_end < cutoff:
+                    try:
+                        iex_bars, iex_end = self.alpaca.intraday_window(symbol, trade_date, "1Min", feed="iex",
+                                                                        end=cutoff)
+                        iex_ok = True
+                    except ProviderError as exc:
+                        self.log.append(f"alpaca iex {symbol}: {exc}")
+            merged: dict[datetime, Bar] = {}
+            for b in sip_bars:
+                merged[b.start] = b
+            for b in iex_bars:
+                if b.start not in merged and (not sip_ok or b.start >= sip_end):
+                    merged[b.start] = b
+            ordered = sorted(bars_before(merged.values(), cutoff), key=lambda b: b.start)
+            if not ordered or ordered[-1].start < cutoff - timedelta(minutes=1):
+                try:  # price only; volume from yfinance extended hours is not trusted
+                    for b in self.yf.intraday("US", symbol, trade_date, "1m", prepost=True):
+                        if b.start not in merged:
+                            merged[b.start] = Bar(b.start, b.open, b.high, b.low, b.close, 0)
                 except ProviderError as exc:
                     self.log.append(f"premarket {symbol}: {exc}")
-            self._pm[(symbol, trade_date)] = bars
-        bars = self._pm.get((symbol, trade_date), [])
-        return bars_before(bars, cutoff)  # look-ahead guard
+            if sip_ok and iex_ok:
+                source, covered = "sip+iex", sip_end
+            elif sip_ok:
+                source, covered = "sip", sip_end
+            elif iex_ok:
+                source, covered = "iex", iex_end
+            else:
+                source, covered = "none", None
+            bars = sorted(bars_before(merged.values(), cutoff), key=lambda b: b.start)  # look-ahead guard
+            self._pm[key] = PremarketData(bars, source, covered)
+        return self._pm[key]
 
     def _catalyst(self, symbol: str, trade_date: str, cutoff: datetime, params: dict) -> tuple[str, bool, str]:
         kws = [k.lower() for k in params["us"]["catalyst_keywords"]]
@@ -173,7 +223,7 @@ class LiveMarketData:
         us = params["us"]
         out, al = [], []
         for sym in us["seed_universe"]:
-            s = UsSymbolInput(symbol=sym)
+            s = UsSymbolInput(symbol=sym, alpaca_configured=self.alpaca.is_enabled())
             try:
                 s.daily = self._us_daily(sym, trade_date)
             except ProviderError as exc:
@@ -189,7 +239,9 @@ class LiveMarketData:
                     s.catalyst = "not_evaluated"
                     out.append(s)
                     continue
-            s.premarket = self._premarket(sym, trade_date, cutoff)
+            pmd = self._premarket_data(sym, trade_date, cutoff)
+            s.premarket = pmd.bars
+            s.volume_source, s.volume_covered_until = pmd.volume_source, pmd.volume_covered_until
             pm = [b for b in s.premarket]
             if s.daily and pm:
                 ch = pm[-1].close / s.daily[0].close - 1

@@ -24,6 +24,10 @@ class UsSymbolInput:
     catalyst_detail: str = ""
     ex_div_or_split: bool = False
     binary_event: bool = False
+    # Pre-market volume provenance (set by the data layer). None = not provided (legacy rule applies).
+    volume_source: str | None = None            # sip | sip+iex | iex | none (none = volume unknown)
+    volume_covered_until: datetime | None = None  # full-market (SIP) coverage end; IEX end if IEX only
+    alpaca_configured: bool | None = None       # data layer tells whether Alpaca keys are configured
 
 
 @dataclass
@@ -63,8 +67,19 @@ def compute_features(s: UsSymbolInput, trade_date: str, params: dict) -> dict:
     pm = [b for b in s.premarket if b.start < lock]
     window = [b for b in pm if w0 <= b.start < w1]
     f["premarket_vol"] = sum(b.volume for b in window)
-    # yfinance often reports 0 volume for extended-hours bars: volume is then unknown, not zero
-    f["premarket_vol_unavailable"] = bool(window) and all(b.volume == 0 for b in window)
+    if s.volume_source is None:
+        # legacy input without provenance: yfinance reports 0 volume for extended-hours bars,
+        # so an all-zero window means unknown, not zero
+        f["premarket_vol_unavailable"] = bool(window) and all(b.volume == 0 for b in window)
+    else:
+        # only "none" (neither Alpaca SIP nor IEX answered) is unknown; a successful SIP/IEX
+        # response with no trades in the window is a real 0 (US-H6 still rejects it)
+        f["premarket_vol_unavailable"] = s.volume_source == "none"
+    cov = s.volume_covered_until
+    f["premarket_vol_source"] = s.volume_source
+    f["premarket_vol_covered_until"] = cov.astimezone(w1.tzinfo).isoformat() if cov is not None else None
+    # SIP + IEX is a lower bound when full-market coverage ends before the window end; never relaxes US-H6
+    f["premarket_vol_partial"] = cov is not None and cov < w1
     f["p_pre"] = pm[-1].close if pm else None
     f["premarket_change"] = (f["p_pre"] / prev - 1) if f["p_pre"] is not None else None
     upto = [b for b in pm if b.start < g1]
@@ -152,9 +167,26 @@ def screen(symbols: list[UsSymbolInput], trade_date: str, params: dict) -> UsScr
                                          if "CATALYST_DATA_UNAVAILABLE" in r["reject_reasons"]]}))
     pm_unknown = [r["symbol"] for r in rows if r["features"].get("premarket_vol_unavailable")]
     if pm_unknown:
-        alerts.append(Alert("warning", "PREMARKET_VOLUME_UNAVAILABLE",
-                            f"盤前成交量資料無法取得（資料源回報為 0），US-H6 無法確認，{len(pm_unknown)} 檔保守排除；"
-                            "建議設定 Alpaca 金鑰取得盤前成交量。", {"symbols": pm_unknown}))
+        by_sym = {s.symbol: s for s in symbols}
+        keys_set = all(by_sym[sym].alpaca_configured for sym in pm_unknown)
+        if keys_set:
+            msg = (f"Alpaca 金鑰已設定，但盤前成交量資料源回報為 0 或請求失敗（SIP 與 IEX 皆無成功回應），"
+                   f"US-H6 無法確認，{len(pm_unknown)} 檔保守排除；請檢查資料源狀態（可執行 providers-check）。")
+        else:
+            msg = (f"盤前成交量資料無法取得（資料源回報為 0），US-H6 無法確認，{len(pm_unknown)} 檔保守排除；"
+                   "建議設定 Alpaca 金鑰取得盤前成交量。")
+        alerts.append(Alert("warning", "PREMARKET_VOLUME_UNAVAILABLE", msg,
+                            {"symbols": pm_unknown, "alpaca_configured": keys_set}))
+    partial = [r for r in rows if r["features"].get("premarket_vol_partial")]
+    if partial:
+        until = min(r["features"]["premarket_vol_covered_until"] for r in partial)
+        hhmm = datetime.fromisoformat(until).strftime("%H:%M")
+        alerts.append(Alert("info", "PREMARKET_VOLUME_PARTIAL",
+                            f"Alpaca 免費方案的全市場（SIP）資料延遲 15 分鐘，{len(partial)} 檔盤前量只累計到 "
+                            f"{hhmm}（ET），之後僅以 IEX 即時資料補計（若可取得），為下限估計，不會放寬 US-H6 門檻。",
+                            {"symbols": [r["symbol"] for r in partial], "covered_until": until,
+                             "covered_until_by_symbol": {r["symbol"]: r["features"]["premarket_vol_covered_until"]
+                                                         for r in partial}}))
     ok.sort(key=lambda r: (-r["_f"]["rel_premarket_vol"], 0 if r["_s"].catalyst_strong else 1, r["symbol"]))
     picks, used = [], {}
     for i, r in enumerate(ok, start=1):

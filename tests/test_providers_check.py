@@ -21,6 +21,9 @@ def test_providers_check_reports_readonly_samples_and_hides_credentials(monkeypa
     candle = {**tw_sample, "date": f"{day}T09:00:00+08:00"}
     alpaca_bar = {"t": f"{day}T14:30:00Z", "o": 100, "h": 101, "l": 99, "c": 100, "v": 20}
     calls = []
+    feeds = []
+    from daytrade.providers import alpaca as alpaca_mod
+    monkeypatch.setattr(alpaca_mod, "_utc_now", lambda: now.astimezone(cal.NEW_YORK))
 
     def fake_get(self, url, *, params, headers, timeout):
         calls.append(url.split("/")[-1])
@@ -45,7 +48,10 @@ def test_providers_check_reports_readonly_samples_and_hides_credentials(monkeypa
             body = {"name": keys[1]}
         elif url.endswith("/stocks/AAPL/bars"):
             assert headers["APCA-API-KEY-ID"] == keys[2] and headers["APCA-API-SECRET-KEY"] == keys[3]
-            assert params["feed"] == "iex"
+            feeds.append(params["feed"])
+            assert params["feed"] == "sip" or params["feed"] == "iex"
+            if params["feed"] == "sip":  # SIP end clamped to (fake) now - 16 min
+                assert params["end"] == "2026-12-01T18:44:00-05:00"
             assert "page_token" not in params
             if params["timeframe"] == "1Day":
                 assert params["start"] == f"{day}T00:00:00-05:00"
@@ -84,8 +90,11 @@ def test_providers_check_reports_readonly_samples_and_hides_credentials(monkeypa
     for value in (*keys, "https://", "X-API-KEY", "X-Finnhub-Token", "APCA-API-"):
         assert value not in captured.out
     lines = captured.out.splitlines()
-    assert len(lines) == 9
-    assert len(calls) == 7
+    assert len(lines) == 10
+    assert len(calls) == 8
+    assert feeds == ["sip", "iex", "iex"]
+    assert any("Alpaca" in line and "SIP" in line and "延遲 15 分鐘" in line and "1 筆" in line for line in lines)
+    assert any("Alpaca" in line and "IEX" in line and "即時" in line and "1 筆" in line for line in lines)
     assert any("Fugle" in line and "historical" in line and "2 筆" in line
                and "09:00:00+08:00" in line and "09:01:00+08:00" in line for line in lines)
     assert any("Finnhub" in line and "quote" in line and "1 筆" in line for line in lines)

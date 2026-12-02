@@ -142,11 +142,16 @@ def test_alpaca_primary_env_prefers_iex_premarket(monkeypatch):
         return original(url, params, headers)
 
     monkeypatch.setattr(http, "get_json", get_json)
-    alpaca = AlpacaDataProvider(http=http)
-    svc = LiveMarketData(alpaca=alpaca, yfp=object())
+    # real clock far after the trade date: SIP covers the whole window, IEX is not needed
+    alpaca = AlpacaDataProvider(http=http, clock=lambda: datetime(2026, 12, 2, 12, tzinfo=cal.NEW_YORK))
+    class NoYF:  # yfinance only fills price; returns nothing here
+        def intraday(self, *a, **k):
+            return []
+
+    svc = LiveMarketData(alpaca=alpaca, yfp=NoYF())
     bars = svc._premarket("AAPL", d, cal.local_dt("US", d, "09:20"))
     assert [b.volume for b in bars] == [20]
-    assert http.calls[0][1]["feed"] == "iex"
+    assert http.calls[0][1]["feed"] == "sip" and len(http.calls) == 1
     assert received == [{"APCA-API-KEY-ID": "fake-primary-id", "APCA-API-SECRET-KEY": "fake-primary-secret"}]
     monkeypatch.delenv("DAYTRADE_ALPACA_API_KEY")
     monkeypatch.delenv("DAYTRADE_ALPACA_API_SECRET")

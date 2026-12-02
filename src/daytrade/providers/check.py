@@ -6,7 +6,7 @@ from datetime import datetime
 from warnings import catch_warnings, filterwarnings
 
 from daytrade import calendar as cal
-from daytrade.providers.alpaca import AlpacaDataProvider
+from daytrade.providers.alpaca import AlpacaDataProvider, SipUnavailable
 from daytrade.providers.base import HttpClient, ProviderDisabled
 from daytrade.providers.finnhub import FinnhubProvider
 from daytrade.providers.fugle import FugleProvider
@@ -69,6 +69,8 @@ def check_providers(now: datetime, out=print) -> int:
     fugle_note = "免費方案有流量限制，當日分 K 於開市後陸續提供"
     finnhub_note = "免費方案有流量與資料存取限制，休市時報價可能沿用上一筆"
     alpaca_note = "免費方案使用 IEX，成交量會低估，盤前資料可能稀少，此處僅取首批資料"
+    sip_note = "全市場（SIP）資料，免費方案僅能查詢 15 分鐘以前的資料（結束時間自動提前 16 分鐘），此處僅取首批資料"
+    iex_note = "IEX 即時資料，僅占全市場成交量一小部分，盤前量為下限，此處僅取首批資料"
     probes = (
         ("TWSE", "MI_INDEX", twse, twse_sample, twse_note),
         ("yfinance", "2330.TW 1 分 K", yf, lambda: yf_sample("TW", "2330", tw_day), yf_note),
@@ -78,7 +80,10 @@ def check_providers(now: datetime, out=print) -> int:
          lambda: _bar_sample(fugle.historical_candles("2330", tw_day)), fugle_note),
         ("Finnhub", "AAPL quote", finnhub, lambda: _quote_sample(finnhub.quote("AAPL")), finnhub_note),
         ("Finnhub", "AAPL profile2", finnhub, profile_sample, finnhub_note),
-        ("Alpaca", "AAPL 1Min", alpaca, lambda: _bar_sample(alpaca.intraday("AAPL", us_day)), alpaca_note),
+        ("Alpaca", "AAPL 1Min SIP（延遲 15 分鐘）", alpaca,
+         lambda: _bar_sample(alpaca.intraday("AAPL", us_day, feed="sip")), sip_note),
+        ("Alpaca", "AAPL 1Min IEX（即時）", alpaca,
+         lambda: _bar_sample(alpaca.intraday("AAPL", us_day, feed="iex")), iex_note),
         ("Alpaca", "AAPL 1Day", alpaca, alpaca_daily_sample, alpaca_note),
     )
     failed = False
@@ -93,6 +98,8 @@ def check_providers(now: datetime, out=print) -> int:
             state = "成功" if count else "無資料"
         except ProviderDisabled:
             state = "略過（尚未設定金鑰）"
+        except SipUnavailable:
+            state = "無法使用（方案不允許查詢近期 SIP 資料，盤前量改用 IEX）"
         except Exception:
             state = "失敗"
             failed = True

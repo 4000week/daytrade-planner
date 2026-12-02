@@ -25,9 +25,17 @@ python3 -m venv .venv
 | `DAYTRADE_TELEGRAM_THREAD_ID` | 本專案專屬主題的 `message_thread_id`；未設定時一律拒絕送出並寫入 `NOTIFY_THREAD_MISSING` 嚴重警示 |
 | `DAYTRADE_FUGLE_API_KEY` | Fugle 行情（選用；未設定時台股分 K 改用 yfinance） |
 | `DAYTRADE_FINNHUB_API_KEY` | Finnhub 報價、公司基本資料、新聞與財報日（選用；未設定時改用 yfinance 財報日與新聞關鍵字，仍無法判斷就保守排除並警示） |
-| `DAYTRADE_ALPACA_API_KEY`／`DAYTRADE_ALPACA_API_SECRET` | Alpaca 行情（選用，只用 `https://data.alpaca.markets` 的 IEX 免費資料；舊名 `DAYTRADE_ALPACA_API_KEY_ID`／`DAYTRADE_ALPACA_API_SECRET_KEY` 仍相容）。美股盤前量優先用 Alpaca（yfinance 盤前量常為 0），但 IEX 只占全市場成交量一小部分，盤前量會**低估** |
+| `DAYTRADE_ALPACA_API_KEY`／`DAYTRADE_ALPACA_API_SECRET` | Alpaca 行情（選用，只用 `https://data.alpaca.markets` 的免費資料；舊名 `DAYTRADE_ALPACA_API_KEY_ID`／`DAYTRADE_ALPACA_API_SECRET_KEY` 仍相容）。美股盤前量見下方「美股盤前成交量」 |
 | `DAYTRADE_DB_PATH` | 資料庫路徑（預設 `data/daytrade.sqlite3`） |
 | `DAYTRADE_LOG_DIR` | 本機紀錄目錄（預設 `logs/`） |
+
+### 美股盤前成交量（US-H6）
+
+- 資料來源順序：**Alpaca SIP 全市場資料**（免費方案延遲 15 分鐘，查詢結束時間自動設為「截止時間」與「現在 − 16 分鐘」較早者）→ **Alpaca IEX 即時資料**（只補 SIP 尚未涵蓋的尾段分鐘，同一分鐘不重複計量）→ **yfinance 盤前 1 分 K**（只補價格，其盤前成交量一律為 0，不採計）。SIP 若回 HTTP 403（方案不允許查詢近期 SIP 資料），會自動改用 IEX。
+- 「SIP ＋ IEX」合計是全市場盤前量的**下限**：SIP 涵蓋終點早於 09:15（ET）時盤前量偏小，屬保守方向，US-H6 門檻（100,000 股）**不會放寬**。
+- 候選的 `features_json` 記錄 `premarket_vol_source`（`sip`／`sip+iex`／`iex`／`none`）、`premarket_vol_covered_until`、`premarket_vol_partial`。
+- 警示 `PREMARKET_VOLUME_UNAVAILABLE`：只有 SIP 與 IEX 都沒有成功回應（或只有 yfinance）時才會出現。未設定 Alpaca 金鑰時建議設定金鑰；已設定金鑰時改為提示檢查資料源狀態（可執行 `providers-check`）。SIP／IEX 成功回應但視窗內沒有成交，視為真的 0 股，依 US-H6 排除，不發此警示。
+- 警示 `PREMARKET_VOLUME_PARTIAL`（資訊，不推播）：盤前量只累計到某個美東時間（SIP 延遲）時提醒為下限估計。
 
 ## CLI
 
@@ -59,11 +67,11 @@ $PY replay --days 7 --dry-run                           # 近 7 天真實 1 分 
 
 ### 行情連線檢查
 
-`providers-check` 依序檢查 TWSE 盤後行情、yfinance 台美股 1 分 K、Fugle 當日及歷史 1 分 K、Finnhub 報價與公司基本資料、Alpaca IEX 1 分 K 和日 K。每列顯示端點簡稱、狀態、筆數、最早及最晚樣本時間與限制說明。未設定金鑰的端點會略過，請求或資料解析失敗時結束碼為 1。休市、尚未公布行情或方案權限可能影響可取得的筆數。
+`providers-check` 依序檢查 TWSE 盤後行情、yfinance 台美股 1 分 K、Fugle 當日及歷史 1 分 K、Finnhub 報價與公司基本資料、Alpaca SIP 1 分 K（延遲 15 分鐘，查詢結束時間自動提前 16 分鐘）、Alpaca IEX 1 分 K（即時）和日 K。SIP 若因方案不允許查詢近期資料而被拒，會顯示「無法使用」，盤前量改用 IEX，不算檢查失敗。每列顯示端點簡稱、狀態、筆數、最早及最晚樣本時間與限制說明。未設定金鑰的端點會略過，請求或資料解析失敗時結束碼為 1。休市、尚未公布行情或方案權限可能影響可取得的筆數。
 
 ### 回放
 
-`replay --days 7 --dry-run` 以證交所、yfinance 與已啟用的行情來源，把近 7 天每個交易日依序跑完「選股 → 鎖定 → 對帳 → 結算 → 推播預覽」，寫入獨立的測試資料庫 `data/replay/replay-YYYYMMDD.sqlite3`。可在 `replay` 子指令後用 `--db` 指定測試資料庫。歷史盤前資料（美股盤前掃描、當時市值、催化劑新聞）無法完整重建。回放同時跑「引擎檢查模式」（台股 2330、2317、2454；美股 AAPL、MSFT、NVDA，寫入 `...-engine.sqlite3`），用來驗證對帳、成本、複利與推播在真實資料上的運作。啟用 Alpaca 時，摘要會標示 IEX 成交量可能低估。摘要輸出到畫面並存成 `replay-output/summary.json`，推播預覽存成 `replay-output/previews.jsonl`。
+`replay --days 7 --dry-run` 以證交所、yfinance 與已啟用的行情來源，把近 7 天每個交易日依序跑完「選股 → 鎖定 → 對帳 → 結算 → 推播預覽」，寫入獨立的測試資料庫 `data/replay/replay-YYYYMMDD.sqlite3`。可在 `replay` 子指令後用 `--db` 指定測試資料庫。歷史盤前資料（美股盤前掃描、當時市值、催化劑新聞）無法完整重建。回放同時跑「引擎檢查模式」（台股 2330、2317、2454；美股 AAPL、MSFT、NVDA，寫入 `...-engine.sqlite3`），用來驗證對帳、成本、複利與推播在真實資料上的運作。啟用 Alpaca 時，摘要會標示資料源狀態（SIP 延遲 15 分鐘＋IEX 即時；盤前量為下限）。摘要輸出到畫面並存成 `replay-output/summary.json`，推播預覽存成 `replay-output/previews.jsonl`。
 
 ## 主要規則落實
 
