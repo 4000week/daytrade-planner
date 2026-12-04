@@ -1,7 +1,7 @@
 """Command line entry: python -m daytrade <command>.
 
-Commands: init-db, run-job, reconcile, notify, recompute-from, review, replay,
-schedule, providers, providers-check. Nothing here starts a resident scheduler."""
+Commands: init-db, run-job, reconcile [--rerun], notify, recompute-from, review,
+resolve-alert, replay, schedule, providers, providers-check. Nothing here starts a resident scheduler."""
 from __future__ import annotations
 
 import argparse
@@ -74,17 +74,21 @@ def cmd_init_db(args) -> int:
     return 0
 
 
-def cmd_run_job(args) -> int:
-    from daytrade.jobs import JobContext, run_job
+def _market_data(conn):
     from daytrade.providers.service import LiveMarketData
+    return LiveMarketData(conn=conn)
+
+
+def cmd_run_job(args, force: bool = False) -> int:
+    from daytrade.jobs import JobContext, run_job
     conn = _open(args)
     markets = ["TW", "US"] if args.market == "ALL" and args.job != "weekly" else [args.market]
     rc = 0
     for m in markets:
         d = args.date or (cal.market_today(m, _now()) if m != "ALL" else _now().date()).isoformat()
-        ctx = JobContext(conn=conn, data=LiveMarketData(conn=conn), notifier=_notifier(args.notifier, args.dry_run),
+        ctx = JobContext(conn=conn, data=_market_data(conn), notifier=_notifier(args.notifier, args.dry_run),
                          now=_now, dry_run=args.dry_run, out=print, db_path=_db_path(args))
-        st = run_job(ctx, m, d, args.job)
+        st = run_job(ctx, m, d, args.job, force=force)
         print(json.dumps({"market": m, "trade_date": d, "job": args.job, "status": st}, ensure_ascii=False))
         rc |= 1 if st == "failed" else 0
     return rc
@@ -92,7 +96,27 @@ def cmd_run_job(args) -> int:
 
 def cmd_reconcile(args) -> int:
     args.job = "reconcile"
-    return cmd_run_job(args)
+    if not getattr(args, "rerun", False):
+        return cmd_run_job(args)
+    from daytrade.db import store
+    conn = _open(args)
+    bk = store.backup_db(conn, _db_path(args), now=_now())
+    conn.close()
+    print(f"已先備份資料庫：{bk}")
+    print("重新對帳：已完成的交易日也會再跑一次（結果不同才寫入新版本，舊版本保留）。")
+    return cmd_run_job(args, force=True)
+
+
+def cmd_resolve_alert(args) -> int:
+    from daytrade import alerts
+    conn = _open(args)
+    try:
+        alerts.resolve_alert(conn, args.alert_id, args.by, args.note, _now())
+    except KeyError:
+        print(f"找不到警示：{args.alert_id}", file=sys.stderr)
+        return 1
+    print(f"已標記警示為已處理：{args.alert_id}（處理人 {args.by}）")
+    return 0
 
 
 def cmd_notify(args) -> int:
@@ -184,7 +208,17 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--date", help="交易日（市場當地日期）")
         s.add_argument("--dry-run", action="store_true", help="只預覽推播，不向 Telegram 發出請求")
         s.add_argument("--notifier", default="telegram", choices=["telegram", "console", "file"])
+        if name == "reconcile":
+            s.add_argument("--rerun", action="store_true",
+                           help="重新對帳已完成的交易日（先自動備份資料庫，再強制重跑盤後對帳；"
+                                "結果不同才寫入新版本，舊版本保留）")
         s.set_defaults(fn=fn)
+
+    s = sub.add_parser("resolve-alert", help="將警示標記為已處理（寫入稽核紀錄）")
+    s.add_argument("--alert-id", required=True, help="警示代號，例如 DATA_MISSING_1M:TW:2026-12-03:2492")
+    s.add_argument("--by", required=True, help="處理人")
+    s.add_argument("--note", default="", help="處理說明")
+    s.set_defaults(fn=cmd_resolve_alert)
 
     s = sub.add_parser("notify", help="送出外送匣中的推播")
     s.add_argument("--dry-run", action="store_true")

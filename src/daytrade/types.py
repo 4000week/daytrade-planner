@@ -49,6 +49,28 @@ class DailyBar:
                         bool(d.get("halted", False)))
 
 
+@dataclass(frozen=True)
+class TwVolumeReference:
+    """TWSE official volume reference for one TW symbol and day, in SHARES.
+
+    raw:     MI_INDEX 成交股數 as published (the first version right after the close holds
+             regular trading only; the later complete version also includes block trades,
+             after-hours fixed-price trades and odd lots).
+    regular: raw minus block (BFIAUU), after-hours fixed price (BFT41U, lots x 1000),
+             intraday odd lot (TWTC7U) and after-hours odd lot (TWT53U); None unless all
+             four datasets were published.
+    parts:   the four deductions in shares (None = dataset not yet published)."""
+    raw: int | None
+    regular: int | None
+    parts: dict = field(default_factory=dict)
+
+    def available(self) -> bool:
+        return self.raw is not None or self.regular is not None
+
+    def to_json(self) -> dict:
+        return {"raw": self.raw, "regular": self.regular, "parts": dict(self.parts)}
+
+
 @dataclass
 class Alert:
     severity: str  # info | warning | critical

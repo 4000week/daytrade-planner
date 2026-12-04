@@ -243,6 +243,63 @@ class TwseProvider:
         return {str(r.get("公司代號", "")).strip(): str(r.get("產業別", "")).strip() for r in data
                 if r.get("公司代號")}
 
+    # ------------------------------------------------------------ volume breakdown (1m completeness check)
+    def _published(self, data) -> bool:
+        return isinstance(data, dict) and data.get("stat") == "OK" and bool(self._tables(data))
+
+    @staticmethod
+    def _tables(data) -> list[dict]:
+        tables = [t for t in (data.get("tables") or []) if isinstance(t, dict)]
+        if data.get("fields"):
+            tables.append({"fields": data.get("fields"), "data": data.get("data")})
+        return [t for t in tables if t.get("data")]
+
+    def _symbol_volume(self, dataset: str, path: str, d: str, select_type: str, vol_field: str,
+                       multiplier: int = 1) -> dict[str, int] | None:
+        """Per-symbol summed volume (shares) from a TWSE afterTrading/block table.
+        None = not yet published (stat != OK or no data rows); a symbol missing from a
+        published table means 0. Rows for the same symbol are summed."""
+        key = (dataset, d)
+        data = self._mem.get(key)
+        if not self._published(data) and self.raw is not None and d < self.today:
+            data = self.raw.get(self.name, dataset, d)
+        if not self._published(data):
+            # an early "not yet published" answer is never trusted from cache: ask again
+            self._mem.pop(key, None)
+            data = self._fetch(dataset, d, f"{RWD}/{path}",
+                               {"date": ymd(d), "selectType": select_type, "response": "json"}, cacheable=False)
+            if self._published(data):
+                self._mem[key] = data
+        if not self._published(data):
+            return None
+        for t in self._tables(data):
+            f = t.get("fields") or []
+            if "證券代號" in f and vol_field in f:
+                i_sym, i_vol = f.index("證券代號"), f.index(vol_field)
+                out: dict[str, int] = {}
+                for row in t["data"]:
+                    sym = str(row[i_sym]).strip()
+                    v = num(row[i_vol])
+                    out[sym] = out.get(sym, 0) + (0 if v is None else int(v) * multiplier)
+                return out
+        return None
+
+    def block_trade_shares(self, d: str) -> dict[str, int] | None:
+        """鉅額交易（BFIAUU）成交股數."""
+        return self._symbol_volume("BFIAUU", "block/BFIAUU", d, "S", "成交股數")
+
+    def after_hours_fixed_shares(self, d: str) -> dict[str, int] | None:
+        """盤後定價交易（BFT41U）成交數量，單位為張，換算成股."""
+        return self._symbol_volume("BFT41U", "afterTrading/BFT41U", d, "ALL", "成交數量", multiplier=1000)
+
+    def odd_lot_intraday_shares(self, d: str) -> dict[str, int] | None:
+        """盤中零股（TWTC7U）成交股數."""
+        return self._symbol_volume("TWTC7U", "afterTrading/TWTC7U", d, "ALL", "成交股數")
+
+    def odd_lot_after_hours_shares(self, d: str) -> dict[str, int] | None:
+        """盤後零股（TWT53U）成交股數."""
+        return self._symbol_volume("TWT53U", "afterTrading/TWT53U", d, "ALL", "成交股數")
+
     def official_daily(self, symbol: str, d: str) -> DailyBar | None:
         q = self.daily_quotes(d)
         if q is None or symbol not in q:

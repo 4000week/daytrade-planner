@@ -49,8 +49,13 @@ class JobContext:
 
 # ---------------------------------------------------------------- runner
 
-def run_job(ctx: JobContext, market: str, trade_date: str, job_type: str, lease_seconds: int = 900) -> str:
-    """Returns 'succeeded' | 'skipped' | 'done' | 'busy' | 'failed'."""
+def run_job(ctx: JobContext, market: str, trade_date: str, job_type: str, lease_seconds: int = 900,
+            force: bool = False) -> str:
+    """Returns 'succeeded' | 'skipped' | 'done' | 'busy' | 'failed'.
+    force=True (reconcile only): re-run a job already finished, e.g. after a rule change;
+    job_run keeps the same key with attempt + 1. Row-level idempotency still applies."""
+    if force and job_type != "reconcile":
+        raise ValueError("force re-run is only allowed for reconcile")
     if job_type not in JOB_TYPES:
         raise ValueError(job_type)
     started = _time.monotonic()
@@ -60,7 +65,7 @@ def run_job(ctx: JobContext, market: str, trade_date: str, job_type: str, lease_
         fn = {"notify_pre": job_notify_pre, "notify_post": job_notify_post, "weekly": job_weekly}[job_type]
         fn(ctx, market, trade_date)
         return "dry_run"
-    got = store.acquire_job(ctx.conn, market, trade_date, job_type, now, lease_seconds)
+    got = store.acquire_job(ctx.conn, market, trade_date, job_type, now, lease_seconds, force=force)
     if got in ("done", "busy"):
         _log(ctx, market, trade_date, job_type, got, started)
         return got
@@ -320,8 +325,13 @@ def job_notify_post(ctx: JobContext, market: str, trade_date: str) -> str:
 
 # ---------------------------------------------------------------- reconcile
 
-def _fetch_bars(ctx, market, symbol, trade_date, min_bars) -> tuple[dict, dict, list[str]]:
-    """Returns ({'1m':bars,'5m':bars}, {interval: provider}, errors)."""
+def _fetch_bars(ctx, market, symbol, trade_date, rules, close_official=None,
+                volume_ref=None) -> tuple[dict, dict, list[str]]:
+    """Returns ({'1m':bars,'5m':bars}, {interval: provider}, errors).
+
+    5m bars are fetched as a spare whenever the 1m bars may be incomplete: no bars, fewer
+    than min_bar_count, or (TW) the official-volume check already says incomplete. A
+    fetched 5m set is not necessarily used (spec 7.4.3)."""
     bars, prov, errs = {}, {}, []
     try:
         p, b = ctx.data.intraday(market, symbol, trade_date, "1m")
@@ -329,7 +339,11 @@ def _fetch_bars(ctx, market, symbol, trade_date, min_bars) -> tuple[dict, dict, 
     except Exception as exc:
         errs.append(f"1m: {exc}")
         bars["1m"] = []
-    if len(bars["1m"]) < min_bars:
+    maybe_incomplete = len(bars["1m"]) == 0 or len(bars["1m"]) < rules.min_bars_1m
+    if not maybe_incomplete:
+        maybe_incomplete = rc.select_source({"1m": bars["1m"]}, rules, trade_date, prov, volume_ref,
+                                            close_official)[0] != "1m"
+    if maybe_incomplete:
         try:
             p, b = ctx.data.intraday(market, symbol, trade_date, "5m")
             bars["5m"], prov["5m"] = b, p
@@ -348,6 +362,18 @@ def _save_snapshot(conn, market, trade_date, symbol, provider, interval, payload
                  (sid, market, trade_date, symbol, provider, interval, len(payload) if isinstance(payload, list) else 1,
                   h, json.dumps(payload, ensure_ascii=False), now_s, now_s, now_s))
     return sid, h
+
+
+def _save_source_snapshot(conn, provider, dataset, as_of, payload, now) -> str:
+    """Non-bar evidence (e.g. official volume reference) in raw_source_snapshot, so the
+    completeness decision can be reproduced later."""
+    h = store.content_hash(payload)
+    now_s = iso(now)
+    sid = f"{provider}:{dataset}:{as_of}:{h[:16]}"
+    conn.execute("INSERT INTO raw_source_snapshot (snapshot_id, provider, dataset, as_of, content_hash, payload,"
+                 " fetched_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING",
+                 (sid, provider, dataset, as_of, h, json.dumps(payload, ensure_ascii=False), now_s, now_s, now_s))
+    return sid
 
 
 def job_reconcile(ctx: JobContext, market: str, trade_date: str) -> str:
@@ -383,13 +409,21 @@ def job_reconcile(ctx: JobContext, market: str, trade_date: str) -> str:
     for o in orders:
         if o["order_status"] != "locked" or holiday:
             continue
-        bars, prov, errs = _fetch_bars(ctx, market, o["symbol"], trade_date, rules.min_bars_1m)
+        errs = []
         try:
             p_off, official = ctx.data.official_daily(market, o["symbol"], trade_date)
         except Exception as exc:
             p_off, official = None, None
             errs.append(f"official: {exc}")
-        fetched[o["order_id"]] = (bars, prov, p_off, official, errs)
+        vref = None
+        if market == "TW":
+            try:  # never lets reconciliation fail (spec 7.4.3)
+                vref = ctx.data.tw_volume_reference(o["symbol"], trade_date)
+            except Exception as exc:
+                errs.append(f"volume_ref: {exc}")
+        bars, prov, bar_errs = _fetch_bars(ctx, market, o["symbol"], trade_date, rules,
+                                           official.close if official is not None else None, vref)
+        fetched[o["order_id"]] = (bars, prov, p_off, official, errs + bar_errs, vref)
     # ---- compute + write atomically
     with transaction(conn):
         day_alerts = []
@@ -442,13 +476,15 @@ def _reconcile_order(conn, ctx, market, trade_date, o, fetched, rules, params, h
                         bool(o["target_capped"]), D(o["limit_down_price"]) if o["limit_down_price"] else None,
                         holiday_cancelled=holiday)
     snapshot_id, hashes = None, {}
-    official = None
+    official, vref = None, None
     if holiday:
         res = rc.reconcile(spec, None, None, rules)
         conn.execute("UPDATE daily_order SET order_status='cancelled_holiday', updated_at=? WHERE order_id=?",
                      (iso(now), oid))
     else:
-        bars, prov, p_off, official_bar, errs = fetched
+        bars, prov, p_off, official_bar, errs, vref = fetched
+        if vref is not None:
+            _save_source_snapshot(conn, "twse", f"tw_volume_reference:{o['symbol']}", trade_date, vref.to_json(), now)
         for iv in ("1m", "5m"):
             if bars.get(iv):
                 sid, h = _save_snapshot(conn, market, trade_date, o["symbol"], prov.get(iv, "unknown"), iv,
@@ -464,23 +500,30 @@ def _reconcile_order(conn, ctx, market, trade_date, o, fetched, rules, params, h
                 snapshot_id = sid
             official = rc.OfficialDaily(official_bar.open, official_bar.high, official_bar.low, official_bar.close,
                                         official_bar.halted)
-        res = rc.reconcile(spec, bars, official, rules)
+        res = rc.reconcile(spec, bars, official, rules, providers=prov, volume_ref=vref)
+        sym = o["symbol"]
+        src_zh = BAR_SOURCE_ZH.get(res.bar_source, res.bar_source)
+        actx = {"symbol": sym, "errors": errs, "completeness": res.notes.get("completeness"),
+                "bars_1m": res.notes.get("bars_1m"), "bar_volume_lots": res.notes.get("bar_volume_lots"),
+                "volume_ref": None if vref is None else vref.to_json()}
         for code, detail in res.warnings:
-            if code in ("DATA_MISSING_1M", "BAR_COUNT_LOW"):
-                day_alerts.append(("warning", code, f"{o['symbol']} 盤後 1 分 K 不完整（{detail}），已降級為 {BAR_SOURCE_ZH.get(res.bar_source, res.bar_source)}",
-                                   {"symbol": o["symbol"], "errors": errs}, o["symbol"]))
+            if code == "DATA_MISSING_1M":
+                # one alert per symbol, only when the 1m bars are really missing (spec 7.4.3)
+                day_alerts.append(("warning", "DATA_MISSING_1M",
+                                   f"{sym} 盤後 1 分 K 缺漏（{detail}），已降級為 {src_zh}", actx, sym))
+                prev_d = cal.prev_trading_day(market, trade_date).isoformat()
+                if conn.execute("SELECT 1 FROM alert WHERE alert_id=?",
+                                (f"DATA_MISSING_1M:{market}:{prev_d}:{sym}",)).fetchone():
+                    day_alerts.append(("critical", "DATA_MISSING_1M_STREAK",
+                                       f"{formatter.MARKET_ZH[market]} {sym} 連續 2 個交易日 1 分 K 缺漏"
+                                       f"（{prev_d}、{trade_date}），請檢查資料源",
+                                       {"symbol": sym, "prev_trade_date": prev_d}, sym))
+            elif code == "BAR_COUNT_LOW":
+                day_alerts.append(("warning", "BAR_COUNT_LOW",
+                                   f"{sym} 盤後 1 分 K 根數偏少（{detail}），已改用 {src_zh}", actx, sym))
             elif code == "CLOSE_MISMATCH":
-                day_alerts.append(("warning", "CLOSE_MISMATCH", f"{o['symbol']} 分 K 收盤與官方收盤價差異超過門檻（{detail}）",
-                                   {"symbol": o["symbol"]}, o["symbol"]))
-        if res.bar_source != "1m":
-            prev_d = cal.prev_trading_day(market, trade_date).isoformat()
-            if conn.execute("SELECT 1 FROM alert WHERE market=? AND trade_date=? AND code='DATA_MISSING_1M' LIMIT 1",
-                            (market, prev_d)).fetchone():
-                day_alerts.append(("critical", "DATA_MISSING_1M_STREAK",
-                                   f"{formatter.MARKET_ZH[market]}連續 2 個交易日抓不到完整 1 分 K", {}, ""))
-            if not any(a[1] == "DATA_MISSING_1M" for a in day_alerts):
-                day_alerts.append(("warning", "DATA_MISSING_1M", f"{formatter.MARKET_ZH[market]}盤後 1 分 K 缺漏，已降級對帳",
-                                   {"symbol": o["symbol"]}, ""))
+                day_alerts.append(("warning", "CLOSE_MISMATCH", f"{sym} 分 K 收盤與官方收盤價差異超過門檻（{detail}）",
+                                   {"symbol": sym}, sym))
         if res.fill_status == "PENDING_REVIEW":
             day_alerts.append(("critical", "HALT_ANOMALY",
                                f"{o['symbol']} 收盤時停牌或無官方收盤價，暫不入帳，請人工覆核；覆核前該市場暫停新掛單。",
@@ -488,6 +531,8 @@ def _reconcile_order(conn, ctx, market, trade_date, o, fetched, rules, params, h
     vals = _fill_values(market, trade_date, o, res, official, params, day_alerts)
     vals["raw_snapshot_id"] = snapshot_id
     vals["_hashes"] = hashes
+    if not holiday:
+        vals["_notes"] = _completeness_note(res, vref)
     if cur is None:
         _insert_fill(conn, oid, 1, vals, now)
         return
@@ -497,9 +542,12 @@ def _reconcile_order(conn, ctx, market, trade_date, o, fetched, rules, params, h
     same = all(str(cur[k]) == str(vals.get(k)) for k in comparable)
     if cur["reviewed_by"]:
         return  # manual review result is authoritative; never overwritten automatically
-    if same and (old_h is None or old_h == hashes):
+    # DATA_REVISED only when the same interval's raw data changed; a spare 5m set fetched
+    # (or no longer fetched) under a different completeness rule is not a data revision
+    revised = old_h is not None and any(k in hashes and old_h[k] != hashes[k] for k in old_h)
+    if same and not revised:
         return  # B1: idempotent
-    if old_h is not None and old_h != hashes:
+    if revised:
         flags = json.loads(vals["flags"])
         if "DATA_REVISED" not in flags:
             flags.append("DATA_REVISED")
@@ -546,11 +594,26 @@ def _fill_values(market, trade_date, o, res: rc.ReconcileResult, official, param
     return v
 
 
+def _completeness_note(res: rc.ReconcileResult, vref) -> dict:
+    """Basis of the bar-source decision, kept in sim_fill.review_note for later checks."""
+    keys = ("completeness", "bars_1m", "bar_volume_lots", "max_gap_minutes", "missing_reasons",
+            "completeness_5m", "bar_volume_lots_5m", "missing_reasons_5m")
+    note = {k: res.notes[k] for k in keys if k in res.notes}
+    note["bar_source"] = res.bar_source
+    if vref is not None:
+        note["volume_ref"] = vref.to_json()
+    return note
+
+
 def _insert_fill(conn, order_id, revision, vals, now):
     vals = dict(vals)
     hashes = vals.pop("_hashes", None)
-    if hashes:
-        vals["review_note"] = json.dumps({"hashes": hashes})
+    notes = vals.pop("_notes", None)
+    if hashes or notes:
+        rn = {"hashes": hashes or {}}
+        if notes:
+            rn["completeness"] = notes
+        vals["review_note"] = json.dumps(rn, ensure_ascii=False)
     now_s = iso(now)
     cols = ["order_id", "revision", "is_current", *vals.keys(), "created_at", "updated_at"]
     conn.execute(f"INSERT INTO sim_fill ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",

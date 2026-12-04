@@ -134,6 +134,9 @@ def _gate_lines(market: str, stats_row: dict, gate_status: str, gate_detail: dic
     return out
 
 
+TW_VOLUME_CHECK_FROM = "2026-12-04"   # spec 7.4.3: TW 1m completeness judged by official volume
+
+
 def post_market_message(market: str, trade_date: str, currency: str, day: dict, fills: list[dict],
                         stats_row: dict, gate_status: str, gate_detail: dict, initial_x100: int,
                         start_date: str, engine_check: bool = False) -> NotificationMessage:
@@ -187,6 +190,8 @@ def post_market_message(market: str, trade_date: str, currency: str, day: dict, 
     if day.get("equity_close_rule_x100") is not None:
         lines.append(f"附註：細算成本下的對照淨值 {fmt_money(day['equity_close_rule_x100'], currency)}（僅供對照，不用於判定）")
     lines += _gate_lines(market, stats_row, gate_status, gate_detail)
+    if market == "TW" and trade_date >= TW_VOLUME_CHECK_FROM:
+        lines.append("資料判定：1 分 K 完整度依證交所官方成交量對帳（2026-12-04 起）")
     if anomalies:
         lines.append("")
         lines.append("異常提醒：" + "、".join(sorted({FLAG_ZH[a] for a in anomalies})))

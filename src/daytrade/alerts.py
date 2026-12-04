@@ -48,6 +48,32 @@ def raise_alert(conn, now: datetime, market: str | None, trade_date: str | None,
     return created
 
 
+def resolve_alert(conn, alert_id: str, resolved_by: str, note: str, now: datetime) -> dict:
+    """Mark an alert as handled: fills resolved_at / resolved_by, merges the note into
+    context_json.resolution_note and writes audit_log. Raises KeyError if not found."""
+    from daytrade.db import store
+    row = conn.execute("SELECT * FROM alert WHERE alert_id=?", (alert_id,)).fetchone()
+    if row is None:
+        raise KeyError(alert_id)
+    try:
+        ctx = json.loads(row["context_json"] or "{}")
+    except ValueError:
+        ctx = {"original_context": row["context_json"]}
+    if not isinstance(ctx, dict):
+        ctx = {"original_context": ctx}
+    if note:
+        ctx["resolution_note"] = note
+    now_s = iso(now)
+    before = {"resolved_at": row["resolved_at"], "resolved_by": row["resolved_by"]}
+    after = {"resolved_at": now_s, "resolved_by": resolved_by, "resolution_note": note}
+    with store.transaction(conn):
+        conn.execute("UPDATE alert SET resolved_at=?, resolved_by=?, context_json=?, updated_at=? WHERE alert_id=?",
+                     (now_s, resolved_by, env.redact(json.dumps(ctx, ensure_ascii=False, default=str)), now_s,
+                      alert_id))
+        store.audit(conn, "alert", alert_id, "resolve", before, after, resolved_by, note, now)
+    return after
+
+
 def open_alerts(conn, market: str | None = None) -> list[dict]:
     q = "SELECT * FROM alert WHERE resolved_at IS NULL"
     args: tuple = ()

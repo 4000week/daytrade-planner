@@ -350,4 +350,11 @@ def test_missing_1m_degrades_and_streak_alert(tmp_path):
         run_day(ctx, clock, "TW", d)
     flags = [json.loads(r[0]) for r in ctx.conn.execute("SELECT flags FROM sim_fill")]
     assert all("FALLBACK_DAILY" in f for f in flags)
-    assert ctx.conn.execute("SELECT COUNT(*) FROM alert WHERE code='DATA_MISSING_1M_STREAK'").fetchone()[0] == 1
+    # streak is counted per symbol: both symbols missed 1m bars on both days -> one critical each
+    rows = ctx.conn.execute("SELECT alert_id, severity FROM alert WHERE code='DATA_MISSING_1M_STREAK'"
+                            " ORDER BY alert_id").fetchall()
+    assert [r[0] for r in rows] == ["DATA_MISSING_1M_STREAK:TW:2026-12-03:1101",
+                                    "DATA_MISSING_1M_STREAK:TW:2026-12-03:1201"]
+    assert all(r[1] == "critical" for r in rows)
+    assert ctx.conn.execute("SELECT COUNT(*) FROM alert WHERE code='DATA_MISSING_1M' AND alert_id LIKE '%:'"
+                            ).fetchone()[0] == 0  # no market-level (empty key) alert any more

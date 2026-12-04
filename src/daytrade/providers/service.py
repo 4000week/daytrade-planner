@@ -18,7 +18,7 @@ from daytrade.providers.fugle import FugleProvider
 from daytrade.providers.twse import TwseProvider
 from daytrade.providers.yf import YFinanceProvider
 from daytrade.tw.screener import TwScreenInput
-from daytrade.types import Alert, Bar, DailyBar
+from daytrade.types import Alert, Bar, DailyBar, TwVolumeReference
 from daytrade.us.screener import UsSymbolInput
 
 
@@ -302,6 +302,30 @@ class LiveMarketData:
         if market == "US" and self.alpaca.is_enabled():
             return "alpaca", self.alpaca.daily(symbol, d)
         return "none", None
+
+    def tw_volume_reference(self, symbol: str, d: str) -> TwVolumeReference | None:
+        """Official TWSE volume references (shares) for the 1m completeness check (spec 7.4.3).
+        Never raises: any provider failure is logged and yields None / missing parts."""
+        try:
+            q = self.twse.daily_quotes(d)
+        except Exception as exc:  # noqa: BLE001 - reconciliation must never fail here
+            self.log.append(f"twse MI_INDEX volume {symbol}: {exc}")
+            return None
+        raw = q[symbol][0].volume if q and symbol in q else None
+        if raw is None:
+            return None
+        parts: dict[str, int | None] = {}
+        for name, fn in (("block", self.twse.block_trade_shares), ("after_hours_fixed", self.twse.after_hours_fixed_shares),
+                         ("odd_lot_intraday", self.twse.odd_lot_intraday_shares),
+                         ("odd_lot_after_hours", self.twse.odd_lot_after_hours_shares)):
+            try:
+                m = fn(d)
+            except Exception as exc:  # noqa: BLE001
+                self.log.append(f"twse {name} {symbol}: {exc}")
+                m = None
+            parts[name] = None if m is None else int(m.get(symbol, 0))
+        regular = raw - sum(parts.values()) if all(v is not None for v in parts.values()) else None
+        return TwVolumeReference(int(raw), regular, parts)
 
     def engine_ref(self, market: str, symbol: str, trade_date: str, cutoff: datetime) -> dict | None:
         prev_d = cal.prev_trading_day(market, trade_date).isoformat()

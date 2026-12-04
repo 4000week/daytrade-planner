@@ -120,6 +120,10 @@ TW_DEFAULTS: dict[str, Any] = {
         "sell_scan_end": "13:24",
         "session_close": "13:30",
         "limit_pct": "0.10",
+        # 1m completeness vs TWSE official volume (spec 7.4.3); read with .get() so older
+        # strategy_config versions without these keys keep working
+        "volume_match_tolerance": "0.005",
+        "max_gap_minutes_1m": 15,
     },
 }
 

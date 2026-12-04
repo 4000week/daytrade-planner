@@ -19,6 +19,11 @@ class FakeData:
         self.bars = {}         # (market, sym, date, interval) -> list[Bar]
         self.official = {}     # (market, sym, date) -> DailyBar
         self.cutoffs = []
+        self.volume_refs = {}  # (sym, date) -> TwVolumeReference (default: unavailable)
+        self.providers = {}    # (market, sym, date, interval) -> provider name (default "fake")
+
+    def tw_volume_reference(self, s, d):
+        return self.volume_refs.get((s, d))
 
     def tw_screen_input(self, d, cutoff, params):
         self.cutoffs.append(("TW", d, cutoff))
@@ -29,7 +34,7 @@ class FakeData:
         return [s for s in self.us.get(d, [])], []
 
     def intraday(self, m, s, d, iv):
-        return "fake", self.bars.get((m, s, d, iv), [])
+        return self.providers.get((m, s, d, iv), "fake"), self.bars.get((m, s, d, iv), [])
 
     def official_daily(self, m, s, d):
         return "fake", self.official.get((m, s, d))

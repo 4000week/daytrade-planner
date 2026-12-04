@@ -167,8 +167,9 @@ def audit(conn, entity: str, entity_key: str, action: str, before, after, actor:
 # ---------------------------------------------------------------- job lease
 
 def acquire_job(conn, market: str, trade_date: str, job_type: str, now: datetime,
-                lease_seconds: int = 900) -> str:
-    """Returns 'acquired', 'done' (already succeeded/skipped) or 'busy' (lease held)."""
+                lease_seconds: int = 900, force: bool = False) -> str:
+    """Returns 'acquired', 'done' (already succeeded/skipped) or 'busy' (lease held).
+    force=True re-acquires a finished job (manual re-run); a held lease is still 'busy'."""
     key = f"{market}:{trade_date}:{job_type}"
     now_s = iso(now)
     lease = iso(now + timedelta(seconds=lease_seconds))
@@ -180,7 +181,7 @@ def acquire_job(conn, market: str, trade_date: str, job_type: str, now: datetime
                 " lease_until, created_at, updated_at) VALUES (?,?,?,?, 'running', 1, ?, ?, ?, ?)",
                 (key, market, trade_date, job_type, now_s, lease, now_s, now_s))
             return "acquired"
-        if row["status"] in ("succeeded", "skipped"):
+        if row["status"] in ("succeeded", "skipped") and not force:
             return "done"
         if row["status"] == "running" and row["lease_until"] and \
                 datetime.fromisoformat(row["lease_until"]) > now:
