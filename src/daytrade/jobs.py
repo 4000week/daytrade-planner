@@ -596,7 +596,7 @@ def _fill_values(market, trade_date, o, res: rc.ReconcileResult, official, param
 
 def _completeness_note(res: rc.ReconcileResult, vref) -> dict:
     """Basis of the bar-source decision, kept in sim_fill.review_note for later checks."""
-    keys = ("completeness", "bars_1m", "bar_volume_lots", "max_gap_minutes", "missing_reasons",
+    keys = ("completeness", "bars_1m", "bar_volume_lots", "max_gap_minutes", "missing_reasons", "volume_undetermined",
             "completeness_5m", "bar_volume_lots_5m", "missing_reasons_5m")
     note = {k: res.notes[k] for k in keys if k in res.notes}
     note["bar_source"] = res.bar_source

@@ -141,32 +141,39 @@ def _max_gap_minutes(bars: list[Bar], rules: MarketRules, trade_date: str) -> in
     return longest
 
 
-def _volume_check(total: int, ref: TwVolumeReference, tol: Decimal) -> tuple[str | None, str]:
-    """Returns (matched kind 'regular' | 'raw' | None, mismatch description)."""
+def _volume_check(total: int, ref: TwVolumeReference, tol: Decimal) -> tuple[str | None, str, bool]:
+    """Returns (matched kind 'regular' | 'raw' | None, mismatch description, definite).
+
+    definite=False: only raw is known (regular not computable) and raw does not match. The
+    MI_INDEX figure may already be the complete version (odd lots, fixed price, block
+    trades included), so the mismatch proves nothing and the volume is undetermined."""
     if ref.raw is not None and ref.raw > 0 and Decimal(total) > Decimal(ref.raw) * (1 + tol):
         diff = (Decimal(total) - ref.raw) / ref.raw
         return None, (f"1 分 K 合計 {_lots_text(total)}，比官方成交股數 {_lots_text(ref.raw)} 還多，"
-                      f"差 {round_half_up(diff * 100, 1)}%")
+                      f"差 {round_half_up(diff * 100, 1)}%"), True
     best = None
     for kind, val in (("regular", ref.regular), ("raw", ref.raw)):
         if val is None or val <= 0:
             continue
         diff = abs(Decimal(total) - val) / val
         if diff <= tol:
-            return kind, ""
+            return kind, "", True
         if best is None or diff < best[2]:
             best = (kind, val, diff)
+    definite = ref.regular is not None
     if best is None:
-        return None, f"1 分 K 合計 {_lots_text(total)}，官方成交量為 0"
+        return None, f"1 分 K 合計 {_lots_text(total)}，官方成交量為 0", definite
     label = "官方一般交易" if best[0] == "regular" else "官方成交股數（未扣除零股、盤後定價與鉅額交易）"
     return None, (f"1 分 K 合計 {_lots_text(total)}，{label} {_lots_text(best[1])}，"
-                  f"差 {round_half_up(best[2] * 100, 1)}%")
+                  f"差 {round_half_up(best[2] * 100, 1)}%"), definite
 
 
 def _verify_tw(raw: list[Bar], rules: MarketRules, trade_date: str, provider: str | None,
                ref: TwVolumeReference | None, close_official: Decimal | None, interval: int):
     """TW completeness check against official volume + close (+ max gap for 1m), spec 7.4.3.
-    Returns (None, {}, []) when not verifiable, else (complete?, notes, reasons)."""
+    Returns (None, notes, []) when not verifiable, else (complete?, notes, reasons).
+    Volume undetermined (only raw known and it does not match) is not verifiable unless the
+    close or max-gap rule already proves the bars incomplete."""
     if (rules.market != "TW" or provider != FUGLE or ref is None or not ref.available() or not raw
             or close_official is None or close_official <= 0):
         return None, {}, []
@@ -174,9 +181,12 @@ def _verify_tw(raw: list[Bar], rules: MarketRules, trade_date: str, provider: st
     notes = {"bar_volume_lots": total // TW_LOT_SHARES, "ref_raw_shares": ref.raw,
              "ref_regular_shares": ref.regular}
     reasons = []
-    kind, why = _volume_check(total, ref, rules.volume_match_tolerance)
-    if kind is None:
+    kind, why, definite = _volume_check(total, ref, rules.volume_match_tolerance)
+    undetermined = kind is None and not definite
+    if kind is None and definite:
         reasons.append(why)
+    if undetermined:
+        notes["volume_undetermined"] = why
     last = raw[-1].close
     diff = abs(last - close_official) / close_official
     if diff > rules.close_mismatch_threshold:
@@ -187,8 +197,14 @@ def _verify_tw(raw: list[Bar], rules: MarketRules, trade_date: str, provider: st
         if gap > rules.max_gap_minutes_1m:
             reasons.append(f"{rules.session_open}–{rules.scan_end} 最長連續 {gap} 分鐘沒有 K 棒，"
                            f"超過上限 {rules.max_gap_minutes_1m} 分鐘")
-    notes["completeness"] = f"volume_match_{kind}" if not reasons else "verified_missing"
-    return not reasons, notes, reasons
+    if reasons:
+        notes["completeness"] = "verified_missing"
+        return False, notes, reasons
+    if undetermined:
+        notes["completeness"] = "volume_undetermined"
+        return None, notes, []
+    notes["completeness"] = f"volume_match_{kind}"
+    return True, notes, []
 
 
 def select_source(bars: dict[str, list[Bar]] | None, rules: MarketRules, trade_date: str,
@@ -220,7 +236,10 @@ def select_source(bars: dict[str, list[Bar]] | None, rules: MarketRules, trade_d
             if len(raw1) >= rules.min_bars_1m:
                 return "1m", b1, raw1, warnings, notes
             low = f"1 分 K 只有 {len(raw1)} 根，低於門檻 {rules.min_bars_1m} 根"
-            if rules.market == "TW":
+            if rules.market == "TW" and "volume_undetermined" in notes:
+                warnings.append(("BAR_COUNT_LOW", f"{low}；官方一般交易量尚未齊全，暫以根數判定"
+                                                  f"（{notes['volume_undetermined']}）"))
+            elif rules.market == "TW":
                 warnings.append(("BAR_COUNT_LOW", f"{low}；無法取得官方成交量，暫以根數判定"))
             else:
                 warnings.append(("BAR_COUNT_LOW", low))
@@ -232,7 +251,7 @@ def select_source(bars: dict[str, list[Bar]] | None, rules: MarketRules, trade_d
     raw5 = _all_day_bars(bars.get("5m") or [], rules, trade_date)
     if raw5:
         ok5, n5, r5 = _verify_tw(raw5, rules, trade_date, providers.get("5m"), volume_ref, close_official, 5)
-        if ok5 is not None:
+        if n5:
             notes["completeness_5m"] = n5["completeness"]
             notes["bar_volume_lots_5m"] = n5["bar_volume_lots"]
             if r5:

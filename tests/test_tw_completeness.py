@@ -356,3 +356,69 @@ def test_cached_not_yet_published_answer_is_fetched_again():
     p = _twse({"TWT53U": {"*": TWT53U}}, raw=raw)
     assert p.odd_lot_after_hours_shares(DAY)["1504"] == 1_192
     assert raw.rows[("twse", "TWT53U", DAY)] == TWT53U
+
+
+# ---------------------------------------------------------------- 2026-12-04 fixes
+
+
+def test_published_empty_table_means_all_zero():
+    empty = {"stat": "OK", "fields": ["證券代號", "證券名稱", "交易別", "成交價", "成交股數", "成交金額"], "data": []}
+    empty_tables = {"stat": "OK", "tables": [{"fields": ["證券代號", "證券名稱", "成交數量"], "data": []}]}
+    no_fields = {"stat": "OK", "data": []}
+    p = _twse({"BFIAUU": {"*": empty}, "BFT41U": {"*": empty_tables}, "TWTC7U": {"*": no_fields},
+               "TWT53U": {"*": ["not", "a", "dict"]}})
+    assert p.block_trade_shares(DAY) == {}           # no block trade that day: published, every symbol = 0
+    assert p.after_hours_fixed_shares(DAY) == {}
+    assert p.odd_lot_intraday_shares(DAY) is None     # no fields -> not yet published
+    assert p.odd_lot_after_hours_shares(DAY) is None  # not a dict -> not yet published
+    svc = _svc(_twse({"MI_INDEX": {"*": MI}, "BFIAUU": {"*": empty}, "BFT41U": {"*": BFT41U},
+                      "TWTC7U": {"*": TWTC7U}, "TWT53U": {"*": TWT53U}}))
+    r = svc.tw_volume_reference("1504", DAY)
+    assert r.parts["block"] == 0 and r.regular == 4_230_000
+
+
+def test_raw_only_mismatch_is_undetermined_not_missing():
+    # like 1504 on 12/04: raw MI_INDEX already the complete version, 1m differs by ~2%
+    bars = thin_stock_bars()                          # 2,340 lots
+    raw = int(2_340_000 * D("1.0207"))
+    b5 = bars_with(lots=50, n=54, interval=5)
+    r = rc.reconcile(order(), {"1m": bars, "5m": b5}, off(), TW_RULES, FUGLE, ref(raw=raw))
+    assert [w[0] for w in r.warnings] == ["BAR_COUNT_LOW"]
+    assert "官方一般交易量尚未齊全，暫以根數判定" in r.warnings[0][1]
+    assert r.bar_source == "5m" and r.notes["completeness"] == "bar_count_fallback"
+    assert "volume_undetermined" in r.notes
+    # enough bars -> 1m directly, no warning
+    r2 = rc.reconcile(order(), {"1m": bars_with(lots=10)}, off(), TW_RULES, FUGLE, ref(raw=2_754_000))
+    assert r2.bar_source == "1m" and r2.warnings == []
+
+
+def test_raw_only_mismatch_with_definite_close_or_gap_problem_is_missing():
+    r = rc.reconcile(order(), {"1m": bars_with(lots=10)}, off(close="101"), TW_RULES, FUGLE, ref(raw=2_754_000))
+    detail = dict(r.warnings)["DATA_MISSING_1M"]
+    assert "官方收盤 101" in detail and "張" not in detail   # undetermined volume is not a reason
+    gap = bars_with(lots=10, drop=range(100, 120))
+    r2 = rc.reconcile(order(), {"1m": gap}, off(), TW_RULES, FUGLE, ref(raw=2_754_000))
+    assert "20 分鐘" in dict(r2.warnings)["DATA_MISSING_1M"]
+
+
+def test_raw_only_but_bars_exceed_raw_is_missing():
+    r = rc.reconcile(order(), {"1m": bars_with(lots=10)}, off(), TW_RULES, FUGLE, ref(raw=2_600_000))
+    assert "還多" in dict(r.warnings)["DATA_MISSING_1M"]
+
+
+def test_regular_available_and_neither_matches_is_missing():
+    r = rc.reconcile(order(), {"1m": thin_stock_bars()}, off(), TW_RULES, FUGLE,
+                     ref(regular=2_400_000, raw=2_450_000))
+    assert r.bar_source != "1m"
+    codes = [w[0] for w in r.warnings]
+    assert "DATA_MISSING_1M" in codes and "BAR_COUNT_LOW" not in codes
+    assert "官方一般交易 2,400 張" in dict(r.warnings)["DATA_MISSING_1M"]
+
+
+def test_5m_raw_only_mismatch_falls_back_to_bar_count():
+    b5 = bars_with(lots=60, n=40, interval=5)        # 2,400 lots, under 52 bars
+    r = rc.reconcile(order(), {"1m": [], "5m": b5}, off(), TW_RULES, FUGLE, ref(raw=2_460_000))
+    assert r.bar_source == "daily" and r.notes["completeness_5m"] == "volume_undetermined"
+    r2 = rc.reconcile(order(), {"1m": [], "5m": bars_with(lots=50, n=54, interval=5)}, off(), TW_RULES, FUGLE,
+                      ref(raw=2_760_000))
+    assert r2.bar_source == "5m" and not any(w[0] == "DATA_MISSING_1M" and "張" in w[1] for w in r2.warnings)

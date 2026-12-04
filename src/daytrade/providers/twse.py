@@ -244,45 +244,46 @@ class TwseProvider:
                 if r.get("公司代號")}
 
     # ------------------------------------------------------------ volume breakdown (1m completeness check)
-    def _published(self, data) -> bool:
-        return isinstance(data, dict) and data.get("stat") == "OK" and bool(self._tables(data))
-
     @staticmethod
-    def _tables(data) -> list[dict]:
+    def _parse_symbol_volume(data, vol_field: str, multiplier: int) -> dict[str, int] | None:
+        """None = not yet published (not a dict, stat != OK, or no table whose fields contain
+        證券代號 and vol_field). stat OK with an empty data list = published, all zero -> {}."""
+        if not isinstance(data, dict) or data.get("stat") != "OK":
+            return None
         tables = [t for t in (data.get("tables") or []) if isinstance(t, dict)]
         if data.get("fields"):
             tables.append({"fields": data.get("fields"), "data": data.get("data")})
-        return [t for t in tables if t.get("data")]
-
-    def _symbol_volume(self, dataset: str, path: str, d: str, select_type: str, vol_field: str,
-                       multiplier: int = 1) -> dict[str, int] | None:
-        """Per-symbol summed volume (shares) from a TWSE afterTrading/block table.
-        None = not yet published (stat != OK or no data rows); a symbol missing from a
-        published table means 0. Rows for the same symbol are summed."""
-        key = (dataset, d)
-        data = self._mem.get(key)
-        if not self._published(data) and self.raw is not None and d < self.today:
-            data = self.raw.get(self.name, dataset, d)
-        if not self._published(data):
-            # an early "not yet published" answer is never trusted from cache: ask again
-            self._mem.pop(key, None)
-            data = self._fetch(dataset, d, f"{RWD}/{path}",
-                               {"date": ymd(d), "selectType": select_type, "response": "json"}, cacheable=False)
-            if self._published(data):
-                self._mem[key] = data
-        if not self._published(data):
-            return None
-        for t in self._tables(data):
+        for t in tables:
             f = t.get("fields") or []
             if "證券代號" in f and vol_field in f:
                 i_sym, i_vol = f.index("證券代號"), f.index(vol_field)
                 out: dict[str, int] = {}
-                for row in t["data"]:
+                for row in t.get("data") or []:
                     sym = str(row[i_sym]).strip()
                     v = num(row[i_vol])
                     out[sym] = out.get(sym, 0) + (0 if v is None else int(v) * multiplier)
                 return out
         return None
+
+    def _symbol_volume(self, dataset: str, path: str, d: str, select_type: str, vol_field: str,
+                       multiplier: int = 1) -> dict[str, int] | None:
+        """Per-symbol summed volume (shares) from a TWSE afterTrading/block table.
+        None = not yet published; a symbol missing from a published table (including a
+        published empty table, e.g. a day without any block trade) means 0. Rows for the
+        same symbol are summed."""
+        key = (dataset, d)
+        parsed = self._parse_symbol_volume(self._mem.get(key), vol_field, multiplier)
+        if parsed is None and self.raw is not None and d < self.today:
+            parsed = self._parse_symbol_volume(self.raw.get(self.name, dataset, d), vol_field, multiplier)
+        if parsed is None:
+            # an early "not yet published" answer is never trusted from cache: ask again
+            self._mem.pop(key, None)
+            data = self._fetch(dataset, d, f"{RWD}/{path}",
+                               {"date": ymd(d), "selectType": select_type, "response": "json"}, cacheable=False)
+            parsed = self._parse_symbol_volume(data, vol_field, multiplier)
+            if parsed is None:
+                self._mem.pop(key, None)
+        return parsed
 
     def block_trade_shares(self, d: str) -> dict[str, int] | None:
         """鉅額交易（BFIAUU）成交股數."""
