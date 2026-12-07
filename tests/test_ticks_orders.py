@@ -51,7 +51,7 @@ def test_tw_order_mode_a_and_lots():
     p = cfg.default_params("TW")
     o = tw_orders.build_order(D("250"), 50_000_000, p)   # budget NT$500,000
     assert o.buy_price == D("248.5")                       # floor_to_tick(248.75)
-    assert o.target_price == D("251.0")                    # ceil_to_tick(250.985)
+    assert o.target_price == D("253.5")                    # ceil_to_tick(248.5 * 1.02 = 253.47)
     assert o.lots == 2 and o.shares == 2000                # 500000 / (248500*1.0004275)
 
 
@@ -68,14 +68,16 @@ def test_A13_skipped_zero_qty_budget_not_redistributed():
 
 
 def test_us_tick_half_up_and_ceil_target():
-    """US: buy = round_half_up(P_pre*0.998, 2); target = ceil(P_buy*1.01, 2)."""
+    """US: buy = round_half_up(P_pre*0.998, 2); target = ceil(P_buy*1.02, 2)."""
     assert us_orders.buy_price(D("120.00"), "0.998") == D("119.76")
     # 100.005 * 1 -> half-up to 100.01 (banker's would give 100.00)
     assert us_orders.buy_price(D("100.005"), "1") == D("100.01")
     assert us_orders.buy_price(D("100.0150"), "1") == D("100.02")
-    assert us_orders.target_price(D("119.76"), "1.01") == D("120.96")
-    assert us_orders.target_price(D("100.00"), "1.01") == D("101.00")
-    assert us_orders.target_price(D("100.01"), "1.01") == D("101.02")  # 101.0101 -> ceil
+    assert us_orders.target_price(D("119.76"), "1.02") == D("122.16")  # 122.1552 -> ceil
+    assert us_orders.target_price(D("100.00"), "1.02") == D("102.00")
+    assert us_orders.target_price(D("100.01"), "1.02") == D("102.02")  # 102.0102 -> ceil
+    o = us_orders.build_order(D("120.00"), 1_500_000, cfg.default_params("US"))
+    assert o.buy_price == D("119.76") and o.target_price == D("122.16")
 
 
 def test_A12a_us_single_pick_half_position():

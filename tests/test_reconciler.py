@@ -168,8 +168,8 @@ def test_reconcile_is_pure_and_deterministic():
 
 
 def test_nofill_counterfactual():
-    bars = session_bars("TW", TW_DAY, "102", {0: ("102", "102", "102", "102"), 3: ("102", "103.2", "102", "103")})
-    r = rc.reconcile(tw_order(), {"1m": bars}, off("102", "103.2", "101.9", "103"), TW_RULES)
+    bars = session_bars("TW", TW_DAY, "102", {0: ("102", "102", "102", "102"), 3: ("102", "104.2", "102", "103")})
+    r = rc.reconcile(tw_order(), {"1m": bars}, off("102", "104.2", "101.9", "103"), TW_RULES)
     assert r.fill_status == rc.NO_FILL
     cf = r.counterfactual
     assert cf["cf_gap_pct"] == D("0.020000") and cf["cf_open_hit_target"] is True

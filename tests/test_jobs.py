@@ -44,7 +44,7 @@ def test_A12a_us_one_pick_half_position(tmp_path):
     run_day(ctx, clock, "US", d)
     o = ctx.conn.execute("SELECT * FROM daily_order").fetchone()
     assert o["budget_x100"] == 1_500_000 and o["position_ratio"] == "0.5"
-    assert o["buy_limit_price"] == "101.80" and o["target_sell_price"] == "102.82"
+    assert o["buy_limit_price"] == "101.80" and o["target_sell_price"] == "103.84"
     row = pd(ctx, "US", d)
     assert row["reserved_cash_x100"] == 1_500_000 and row["allocation_ratio"] == "0.5"
     pre = ctx.conn.execute("SELECT payload_json FROM notification_outbox WHERE kind='pre_market'").fetchone()[0]
@@ -89,11 +89,11 @@ def test_A16_three_day_compounding(tmp_path):
     assert rows[0]["equity_open_x100"] == 100_000_000
     for a, b in zip(rows, rows[1:]):
         assert b["equity_open_x100"] == a["equity_close_x100"]
-    # hand calculation day 1: budget 500,000 -> 5 lots @99.5
-    # 1101 TP: gross (100.5-99.5)*5000 = 5000; conservative = 497,500*0.4% = 1990 -> +3010
+    # hand calculation day 1: budget 500,000 -> 5 lots @99.5, target ceil_to_tick(99.5*1.02)=101.5
+    # 1101 TP: gross (101.5-99.5)*5000 = 10000; conservative = 497,500*0.4% = 1990 -> +8010
     # 1201 close 98: gross -7500; conservative 1990 -> -9490
-    assert rows[0]["net_pnl_x100"] == (3010 - 9490) * 100
-    assert rows[0]["equity_close_x100"] == 100_000_000 - 648_000
+    assert rows[0]["net_pnl_x100"] == (8010 - 9490) * 100
+    assert rows[0]["equity_close_x100"] == 100_000_000 - 148_000
     f = ctx.conn.execute("SELECT * FROM sim_fill WHERE order_id='TW:2026-12-02:1101'").fetchone()
     assert f["fill_status"] == "TAKE_PROFIT" and f["quantity_shares"] == 5000
     assert f["cost_conservative_x100"] == 199_000 and f["cost_rule_x100"] < 199_000

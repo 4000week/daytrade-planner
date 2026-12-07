@@ -52,10 +52,17 @@ def _hm(iso_s: str | None) -> str:
     return iso_s[11:16]
 
 
+def _target_pct_label(multiplier: str | Decimal = "1.02") -> str:
+    pct = (Decimal(str(multiplier)) - 1) * 100
+    if pct == pct.to_integral_value():
+        return f"+{int(pct)}%"
+    return f"+{pct.normalize()}%"
+
+
 def pre_market_message(market: str, trade_date: str, config_version: int, equity_open_x100: int,
                        currency: str, orders: list[dict], reserved_x100: int, idle_x100: int,
                        allocation_ratio: str | None, notes: list[str] | None = None,
-                       engine_check: bool = False) -> NotificationMessage:
+                       engine_check: bool = False, target_multiplier: str | None = None) -> NotificationMessage:
     lines = [f"策略版本 v{config_version}｜期初淨值 {fmt_money(equity_open_x100, currency)}"]
     if engine_check:
         lines.append("（回放引擎檢查模式：固定流動性標的，非選股結果）")
@@ -85,7 +92,8 @@ def pre_market_message(market: str, trade_date: str, config_version: int, equity
         lines.append(f"閒置現金（{len(orders)} 檔合計）{fmt_money(idle_x100 + reserved_x100, currency)}")
     for n in notes or []:
         lines.append(f"資料品質提醒：{n}")
-    lines.append("規則：開盤前掛好買單與 +1% 賣單，盤中不盯盤，未達標以收盤價平倉。")
+    label = _target_pct_label(target_multiplier or "1.02")
+    lines.append(f"規則：開盤前掛好買單與 {label} 賣單，盤中不盯盤，未達標以收盤價平倉。")
     if not active:
         lines.append("本日所有標的都買不起一個交易單位，實際不掛單。")
     return NotificationMessage(

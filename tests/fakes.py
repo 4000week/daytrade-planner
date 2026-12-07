@@ -60,11 +60,12 @@ def set_tw_day(fd, d, symbols, fills=None, close="100"):
         if mode in ("tp", "close"):
             ov[10] = ("100", "100", "99", "99.6")
         if mode == "tp":
-            ov[20] = ("100.4", "101", "100.4", "100.8")
+            ov[20] = ("100.4", "102", "100.4", "100.8")
         if mode == "close":
             c = D(close)
         fd.bars[("TW", s, d, "1m")] = session_bars("TW", d, "100", ov)
-        fd.official[("TW", s, d)] = DailyBar(d, D("100"), D("101"), D("99"), c, 1, D(1))
+        official_high = D("102") if mode == "tp" else D("101")
+        fd.official[("TW", s, d)] = DailyBar(d, D("100"), official_high, D("99"), c, 1, D(1))
 
 
 def us_symbol(sym, d, sector="Technology", pm_change="0.02", catalyst="yes", mcap="2000000000000"):
