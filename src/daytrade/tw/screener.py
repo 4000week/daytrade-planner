@@ -28,6 +28,7 @@ class TwScreenInput:
     t86: dict[str, dict[str, tuple[int, int]]] | None = None  # date -> symbol -> (foreign, trust)
     t86_dates: list[str] = field(default_factory=list)        # d1..d3
     source_alerts: list[Alert] = field(default_factory=list)  # data-layer alerts to keep
+    missing_notes: list[str] = field(default_factory=list)    # why each missing dataset could not be had
 
 
 @dataclass
@@ -42,6 +43,10 @@ def is_ordinary_share(symbol: str, name: str | None) -> bool:
     return bool(_ORDINARY.match(symbol)) and not symbol.startswith("91")
 
 
+def _why(inp: TwScreenInput) -> str:
+    return "原因：" + "；".join(inp.missing_notes) + "。" if inp.missing_notes else ""
+
+
 def screen(inp: TwScreenInput, params: dict) -> TwScreenOutput:
     alerts: list[Alert] = list(inp.source_alerts)
     missing = [n for n, v in (("當沖標的名單", inp.daytrade_set), ("處置股公告", inp.punish_set),
@@ -49,11 +54,13 @@ def screen(inp: TwScreenInput, params: dict) -> TwScreenOutput:
     if missing:
         alerts.append(Alert("critical", "DATA_MISSING_DAILY",
                             f"台股盤前必要資料取不到：{'、'.join(missing)}；本日台股空手。"
-                            "注意股與除權息資料不沿用舊快照；當沖標的名單與處置股公告只在有前一交易日快照時才沿用，這次沒有可用快照。",
-                            {"missing": missing}))
+                            "處置股、注意股與除權息資料一律不沿用舊快照；當沖標的名單只在有前一交易日快照時才沿用。"
+                            + _why(inp),
+                            {"missing": missing, "reasons": list(inp.missing_notes)}))
         return TwScreenOutput([], [], "DATA_MISSING_DAILY", alerts)
     if not inp.history:
-        alerts.append(Alert("critical", "DATA_MISSING_DAILY", "台股盤前日線資料取不到；本日台股空手。"))
+        alerts.append(Alert("critical", "DATA_MISSING_DAILY", "台股盤前日線資料取不到；本日台股空手。" + _why(inp),
+                            {"reasons": list(inp.missing_notes)}))
         return TwScreenOutput([], [], "DATA_MISSING_DAILY", alerts)
 
     sc = cfg.tw_scoring_decimals(params)

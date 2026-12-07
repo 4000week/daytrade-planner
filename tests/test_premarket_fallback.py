@@ -130,8 +130,8 @@ def test_success_saves_snapshot(tmp_path):
     assert slept == []
     assert twse.calls["history"] == 1 and twse.calls["daytrade"] == 1
     assert inp.daytrade_set == set(SYMS)
-    # notice / exright are never reused, so they are not stored
-    assert {r["dataset"] for r in snapshot_rows(conn)} == {"history", "daytrade", "punish"}
+    # punish / notice / exright are never reused, so they are not stored
+    assert {r["dataset"] for r in snapshot_rows(conn)} == {"history", "daytrade"}
     assert all(r["as_of"] == TRADE and r["fetched_at"].startswith("2026-12-02T08:30:00") for r in snapshot_rows(conn))
     assert not any(a.code == DATA_STALE_SNAPSHOT for a in out.alerts)
     assert len(out.picks) == 2
@@ -165,21 +165,20 @@ def test_all_retries_fail_with_snapshot_uses_it_and_critical_alert(tmp_path):
     svc0, _, conn = make_svc(tmp_path, FakeTwse(history=good_history()))
     seed_snapshot(conn, "history", TRADE, datetime(2026, 12, 2, 8, 31, tzinfo=cal.TAIPEI))
     seed_snapshot(conn, "daytrade", PREV, SNAP_AT)
-    seed_snapshot(conn, "punish", PREV, SNAP_AT)
-    twse = FakeTwse(history=good_history(), fail_left={"history": 99, "daytrade": 99, "punish": 99})
+    twse = FakeTwse(history=good_history(), fail_left={"history": 99, "daytrade": 99})
     svc, slept, _ = make_svc(tmp_path, twse, conn=conn)
     inp = svc.tw_screen_input(TRADE, CUTOFF, PARAMS)
     out = screen(inp, PARAMS)
-    assert [twse.calls[k] for k in ("history", "daytrade", "punish")] == [3, 3, 3]
-    assert twse.calls["notice"] == 1 and twse.calls["exright"] == 1
-    assert slept == [5.0, 15.0] * 3
+    assert [twse.calls[k] for k in ("history", "daytrade")] == [3, 3]
+    assert [twse.calls[k] for k in ("punish", "notice", "exright")] == [1, 1, 1]
+    assert slept == [5.0, 15.0] * 2
     assert inp.daytrade_set == set(SYMS) and inp.history and inp.punish_set == set()
     stale = [a for a in out.alerts if a.code == DATA_STALE_SNAPSHOT]
     assert len(stale) == 1 and stale[0].severity == "critical"
     assert "資料可能過期" in stale[0].message
     assert "2026-12-01 08:41 台北" in stale[0].message and "2026-12-02 08:31 台北" in stale[0].message
-    assert "注意股與除權息資料不沿用快照" in stale[0].message
-    assert {s["dataset"] for s in stale[0].context["stale"]} == {"history", "daytrade", "punish"}
+    assert "處置股、注意股與除權息資料不沿用快照" in stale[0].message
+    assert {s["dataset"] for s in stale[0].context["stale"]} == {"history", "daytrade"}
     assert len(out.picks) == 2
 
 
@@ -201,8 +200,7 @@ def test_stale_snapshot_enqueued_on_existing_telegram_path(tmp_path):
     ctx, clock = make_ctx(tmp_path)
     seed_snapshot(ctx.conn, "history", TRADE, datetime(2026, 12, 2, 8, 31, tzinfo=cal.TAIPEI))
     seed_snapshot(ctx.conn, "daytrade", PREV, SNAP_AT)
-    seed_snapshot(ctx.conn, "punish", PREV, SNAP_AT)
-    twse_fail = FakeTwse(history=good_history(), fail_left={"history": 99, "daytrade": 99, "punish": 99})
+    twse_fail = FakeTwse(history=good_history(), fail_left={"history": 99, "daytrade": 99})
     live, _, _ = make_svc(tmp_path, twse_fail, now=datetime(2026, 12, 2, 8, 30, tzinfo=cal.TAIPEI), conn=ctx.conn)
     ctx.data = live
     clock["t"] = CUTOFF
@@ -233,7 +231,7 @@ def test_list_snapshot_rejected_when_30_days_old(tmp_path):
 
 def test_list_snapshot_accepted_only_for_previous_trading_day(tmp_path):
     svc, _, _ = make_svc(tmp_path, FakeTwse(history=good_history()))
-    for ds in ("daytrade", "punish"):
+    for ds in ("daytrade",):
         assert svc._snapshot_usable(ds, TRADE, _snap(PREV))
         assert not svc._snapshot_usable(ds, TRADE, _snap("2026-11-30"))   # two trading days back
         assert not svc._snapshot_usable(ds, TRADE, _snap(TRADE))           # same day is not "previous"
@@ -243,9 +241,9 @@ def test_list_snapshot_accepted_only_for_previous_trading_day(tmp_path):
         assert not svc._snapshot_usable(ds, "2026-12-07", _snap("2026-12-06"))
 
 
-def test_notice_and_exright_snapshots_are_never_reused(tmp_path):
+def test_punish_notice_and_exright_snapshots_are_never_reused(tmp_path):
     svc, _, _ = make_svc(tmp_path, FakeTwse(history=good_history()))
-    for ds in ("notice", "exright"):
+    for ds in ("punish", "notice", "exright"):     # punish: spec 5.1.1, user decision 2026-12-08 (Q2)
         assert not svc._snapshot_usable(ds, TRADE, _snap(PREV))
         assert not svc._snapshot_usable(ds, TRADE, _snap(TRADE))
 

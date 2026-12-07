@@ -165,7 +165,10 @@ def job_prepare(ctx: JobContext, market: str, trade_date: str) -> str:
 def _screen_tw(ctx, trade_date, cutoff, params) -> dict:
     if ctx.engine_check:
         return _engine_candidates(ctx, "TW", trade_date, cutoff)
-    deadline = Deadline(tw_prepare_budget_seconds(trade_date, ctx.now()), clock=ctx.monotonic)
+    budget = tw_prepare_budget_seconds(trade_date, ctx.now())
+    deadline = Deadline(budget, clock=ctx.monotonic)
+    deadline.reason = (f"已到 {TW_PREPARE_HARD_STOP} 截止時間" if budget < TW_PREPARE_MAX_BUDGET_SECONDS
+                       else f"{TW_PREPARE_MAX_BUDGET_SECONDS} 秒時間預算（最晚 {TW_PREPARE_HARD_STOP}）用完")
     inp = ctx.data.tw_screen_input(trade_date, cutoff, params, deadline=deadline)
     outp = tw_screener.screen(inp, params)
     return {"candidates": outp.candidates, "picks": outp.picks, "empty_reason": outp.empty_reason,

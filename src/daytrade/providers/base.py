@@ -35,6 +35,7 @@ class Deadline:
         self.clock = clock
         self.seconds = max(0.0, float(seconds))
         self.end = clock() + self.seconds
+        self.reason = ""   # human-readable cause shown in alerts when this budget runs out
 
     def remaining(self) -> float:
         return self.end - self.clock()
