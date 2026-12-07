@@ -312,8 +312,10 @@ def job_lock(ctx: JobContext, market: str, trade_date: str) -> str:
         notes = []
         if ctx.engine_check:
             notes.append("回放引擎檢查模式")
+        mul = params["tw" if market == "TW" else "us"]["target_multiplier"]
         msg = formatter.pre_market_message(market, trade_date, ver, eo, currency, order_rows, alloc.reserved_x100,
-                                           idle, alloc.ratio_str, engine_check=ctx.engine_check)
+                                           idle, alloc.ratio_str, engine_check=ctx.engine_check,
+                                           target_multiplier=mul)
         outbox.enqueue(conn, msg, now)
     return "succeeded"
 

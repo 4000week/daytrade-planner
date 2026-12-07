@@ -189,20 +189,20 @@ def test_error_messages_redact_token():
 
 def test_message_templates_have_required_fields():
     o = {"symbol": "2330", "name": "範例", "ref_price": "250", "buy_limit_price": "248.5",
-         "target_sell_price": "251.0", "quantity_lots": 1, "quantity_shares": 1000, "est_cost_x100": 24_850_000,
+         "target_sell_price": "253.5", "quantity_lots": 1, "quantity_shares": 1000, "est_cost_x100": 24_850_000,
          "order_status": "locked", "pick_reason": "量比 1.6"}
     m = formatter.pre_market_message("TW", "2026-12-02", 1, 100_000_000, "TWD", [o, dict(o, symbol="2317")], 0, 100,
-                                     "0.5")
+                                     "0.5", target_multiplier="1.02")
     t = formatter.render_text(m)
-    for s in ("【台股｜盤前掛單】2026-12-02（三）", "策略版本 v1｜期初淨值 NT$1,000,000", "參考價 250.0｜買價 248.5｜目標 251.0",
-              "1 張｜預估投入 NT$248,500", "規則：開盤前掛好買單與 +1% 賣單"):
+    for s in ("【台股｜盤前掛單】2026-12-02（三）", "策略版本 v1｜期初淨值 NT$1,000,000", "參考價 250.0｜買價 248.5｜目標 253.5",
+              "1 張｜預估投入 NT$248,500", "規則：開盤前掛好買單與 +2% 賣單"):
         assert s in t
-    u = dict(o, symbol="AAA", name="", ref_price="120.00", buy_limit_price="119.76", target_sell_price="120.96",
+    u = dict(o, symbol="AAA", name="", ref_price="120.00", buy_limit_price="119.76", target_sell_price="122.16",
              quantity_shares=125, est_cost_x100=1_497_000)
     t = formatter.render_text(formatter.pre_market_message("US", "2026-12-02", 2, 3_000_000, "USD", [u], 1_500_000,
-                                                           3000, "0.5"))
+                                                           3000, "0.5", target_multiplier="1.02"))
     assert "本日只有 1 檔符合條件，採半倉：投入上限 50%，保留現金 US$15,000.00" in t
-    assert "盤前價 120.00｜買價 119.76｜目標 120.96" in t and "125 股｜預估投入 US$14,970.00" in t
+    assert "盤前價 120.00｜買價 119.76｜目標 122.16" in t and "125 股｜預估投入 US$14,970.00" in t
     nt = formatter.render_text(formatter.no_trade_message("TW", "2026-12-02", "EMPTY_DAY_INSUFFICIENT_PICKS"))
     assert "候選不足 2 檔" in nt
 
@@ -212,3 +212,18 @@ def test_gate_text_uses_next_checkpoint_not_end():
     lines = formatter._gate_lines("TW", {}, "adjust", d)
     t = "\n".join(lines)
     assert "下一個檢查節點：第 80 個交易日" in t and "結束" not in t
+
+
+def test_pre_market_requires_target_multiplier_and_follows_config():
+    o = {"symbol": "2330", "name": "範例", "ref_price": "250", "buy_limit_price": "248.5",
+         "target_sell_price": "253.5", "quantity_lots": 1, "quantity_shares": 1000, "est_cost_x100": 24_850_000,
+         "order_status": "locked"}
+    with pytest.raises(TypeError):
+        formatter.pre_market_message("TW", "2026-12-02", 1, 100_000_000, "TWD", [o], 0, 100, "0.5")
+    t101 = formatter.render_text(formatter.pre_market_message(
+        "TW", "2026-12-02", 1, 100_000_000, "TWD", [o], 0, 100, "0.5", target_multiplier="1.01"))
+    t102 = formatter.render_text(formatter.pre_market_message(
+        "TW", "2026-12-02", 1, 100_000_000, "TWD", [o], 0, 100, "0.5", target_multiplier="1.02"))
+    assert "規則：開盤前掛好買單與 +1% 賣單" in t101
+    assert "規則：開盤前掛好買單與 +2% 賣單" in t102
+    assert "+2%" not in t101

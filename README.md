@@ -43,6 +43,8 @@ python3 -m venv .venv
 PY=".venv/bin/python -m daytrade"      # 未安裝套件時：PYTHONPATH=src .venv/bin/python -m daytrade
 
 $PY init-db --start-date 2026-12-07 --status shadow     # 建表、策略參數 v1（台股）／v2（美股）、資金池
+$PY bump-target --multiplier 1.02                    # 預覽為既有資料庫新增 +2% 停利版本（不寫入）
+$PY bump-target --multiplier 1.02 --apply            # 確認後寫入；自各市場下一個交易日起生效
 $PY providers                                           # 資料源與推播設定狀態（不顯示任何金鑰）
 $PY providers-check                                     # 連線檢查五個唯讀行情來源
 $PY schedule                                            # 列出排程定義與下一次觸發時間（不啟動）

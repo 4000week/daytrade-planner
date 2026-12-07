@@ -59,6 +59,7 @@ class MarketRules:
     close_mismatch_threshold: Decimal = Decimal("0.005")
     volume_match_tolerance: Decimal = Decimal("0.005")   # TW only (spec 7.4.3)
     max_gap_minutes_1m: int = 15                         # TW only (spec 7.4.3)
+    target_multiplier: Decimal = Decimal("1.02")
 
     @staticmethod
     def from_params(params: dict) -> "MarketRules":
@@ -67,9 +68,12 @@ class MarketRules:
             tw = params["tw"]
             return MarketRules("TW", tw["session_open"], tw["sell_scan_end"],
                                int(params["min_bar_count"]), D(params["close_mismatch_threshold"]),
-                               D(tw.get("volume_match_tolerance", "0.005")), int(tw.get("max_gap_minutes_1m", 15)))
-        return MarketRules("US", params["us"]["session_open"], params["us"]["session_last_bar"],
-                           int(params["min_bar_count"]), D(params["close_mismatch_threshold"]))
+                               D(tw.get("volume_match_tolerance", "0.005")), int(tw.get("max_gap_minutes_1m", 15)),
+                               D(tw["target_multiplier"]))
+        us = params["us"]
+        return MarketRules("US", us["session_open"], us["session_last_bar"],
+                           int(params["min_bar_count"]), D(params["close_mismatch_threshold"]),
+                           target_multiplier=D(us["target_multiplier"]))
 
 
 @dataclass
@@ -338,7 +342,7 @@ def _risk(r: ReconcileResult, path: list[Bar], buy_exec: Decimal, exit_price: De
 
 
 def _counterfactual(order: OrderSpec, open_p: Decimal | None, close_p: Decimal | None,
-                    later_bars: list[Bar] | None) -> dict:
+                    later_bars: list[Bar] | None, target_multiplier: Decimal = Decimal("1.02")) -> dict:
     cf: dict = {"cf_open_to_close_pct": None, "cf_open_hit_target": None, "cf_gap_pct": None}
     if open_p is not None and open_p > 0:
         if close_p is not None:
@@ -346,7 +350,7 @@ def _counterfactual(order: OrderSpec, open_p: Decimal | None, close_p: Decimal |
         if order.prev_close:
             cf["cf_gap_pct"] = round_half_up((open_p - order.prev_close) / order.prev_close, 6)
         if later_bars is not None:
-            tgt = open_p * Decimal("1.01")
+            tgt = open_p * target_multiplier
             cf["cf_open_hit_target"] = any(b.high > tgt for b in later_bars)
     return cf
 
@@ -369,7 +373,7 @@ def _reconcile_tw_bars(order: OrderSpec, bars: list[Bar], official: OfficialDail
                 r.buy_price_exec, r.buy_time, k_buy = order.buy_price, _iso(b.start), i
                 break
     if k_buy is None:
-        r.counterfactual = _counterfactual(order, o, c, scan)
+        r.counterfactual = _counterfactual(order, o, c, scan, rules.target_multiplier)
         return r
     after = scan[k_buy + 1:]
     if not order.target_capped:
@@ -416,7 +420,7 @@ def _reconcile_us_bars(order: OrderSpec, bars: list[Bar], allbars: list[Bar], of
                 r.buy_price_exec, r.buy_time, k_buy = order.buy_price, _iso(b.start), i
                 break
     if k_buy is None:
-        r.counterfactual = _counterfactual(order, o_eff, c, bars[1:] if bars else None)
+        r.counterfactual = _counterfactual(order, o_eff, c, bars[1:] if bars else None, rules.target_multiplier)
         return r
     after = bars[k_buy + 1:]
     for j, b in enumerate(after):

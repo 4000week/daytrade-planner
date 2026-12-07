@@ -1,6 +1,6 @@
 """Command line entry: python -m daytrade <command>.
 
-Commands: init-db, run-job, reconcile [--rerun], notify, recompute-from, review,
+Commands: init-db, bump-target, run-job, reconcile [--rerun], notify, recompute-from, review,
 resolve-alert, replay, schedule, providers, providers-check. Nothing here starts a resident scheduler."""
 from __future__ import annotations
 
@@ -189,6 +189,45 @@ def cmd_providers_check(args) -> int:
     return check_providers(_now())
 
 
+
+def cmd_bump_target(args) -> int:
+    from daytrade import config as cfg
+    from daytrade.db import store
+    conn = _open(args)
+    dry_run = (not args.apply) or args.dry_run
+    markets = ("TW", "US") if args.market == "ALL" else (args.market,)
+    try:
+        rows = store.bump_target_multiplier(
+            conn, args.multiplier, _now(), markets=markets, dry_run=dry_run,
+            approved_by=args.approved_by, change_reason=args.reason,
+            backup_path=None if dry_run else _db_path(args))
+    except cfg.ConfigError as exc:
+        print(f"無法更新策略參數：{exc}", file=sys.stderr)
+        return 1
+    if dry_run:
+        print("預覽（未寫入資料庫）：")
+    else:
+        print("已寫入資料庫：")
+    for r in rows:
+        mzh = "台股" if r["market"] == "TW" else "美股"
+        if r["action"] == "unchanged":
+            print(f"  {mzh}：下一個交易日 {r['effective_from']} 已是策略版本 v{r['config_version']}、"
+                  f"target_multiplier={r['target_multiplier']}，不必新增。")
+        elif dry_run:
+            print(f"  {mzh}：將新增策略版本 v{r['config_version']}，自 {r['effective_from']} 起"
+                  f" target_multiplier={r['target_multiplier']}（現行 v{r['previous_version']} 為 "
+                  f"{r['previous_multiplier']}，截止日改為 {r['previous_effective_to']}）。")
+        else:
+            print(f"  {mzh}：已新增策略版本 v{r['config_version']}，自 {r['effective_from']} 起"
+                  f" target_multiplier={r['target_multiplier']}（原 v{r['previous_version']} 截止日"
+                  f" {r['previous_effective_to']}）。已鎖定掛單與歷史成交不會被改寫。")
+        print(json.dumps(r, ensure_ascii=False))
+    if dry_run and any(r["action"] == "insert" for r in rows):
+        print("未加 --apply，沒有寫入。確認後請執行：daytrade bump-target --multiplier "
+              f"{args.multiplier} --apply")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _Parser(prog="daytrade", description="台美股無盯盤當沖紙上模擬（Phase 1）")
     p.add_argument("--db", help="SQLite 檔案路徑（預設 data/daytrade.sqlite3）")
@@ -256,6 +295,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("providers-check", help="以唯讀行情請求檢查各資料源")
     s.set_defaults(fn=cmd_providers_check)
+
+    s = sub.add_parser("bump-target", help="為既有資料庫新增停利倍數的策略版本（預設只預覽，需 --apply 才寫入）")
+    s.add_argument("--multiplier", default="1.02", help="目標賣價倍數（預設 1.02，即 +2%%）")
+    s.add_argument("--market", default="ALL", choices=["TW", "US", "ALL"], help="市場（預設兩個市場都處理）")
+    s.add_argument("--apply", action="store_true", help="實際寫入新的 strategy_config 版本（會先備份資料庫）")
+    s.add_argument("--dry-run", action="store_true", help="只預覽、不寫入（預設就是預覽）")
+    s.add_argument("--approved-by", default="中肯", help="核准人")
+    s.add_argument("--reason", default=None, help="變更說明")
+    s.set_defaults(fn=cmd_bump_target)
+
     return p
 
 

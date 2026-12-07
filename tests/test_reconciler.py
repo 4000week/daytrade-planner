@@ -168,11 +168,12 @@ def test_reconcile_is_pure_and_deterministic():
 
 
 def test_nofill_counterfactual():
+    """Open 102, high 103.2: hits O*1.01 but not O*1.02, so a hardcoded 1.01 would fail this test."""
     bars = session_bars("TW", TW_DAY, "102", {0: ("102", "102", "102", "102"), 3: ("102", "103.2", "102", "103")})
     r = rc.reconcile(tw_order(), {"1m": bars}, off("102", "103.2", "101.9", "103"), TW_RULES)
     assert r.fill_status == rc.NO_FILL
     cf = r.counterfactual
-    assert cf["cf_gap_pct"] == D("0.020000") and cf["cf_open_hit_target"] is True
+    assert cf["cf_gap_pct"] == D("0.020000") and cf["cf_open_hit_target"] is False
     assert cf["cf_open_to_close_pct"] == D("0.009804")
 
 
