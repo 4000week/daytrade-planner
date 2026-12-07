@@ -13,6 +13,12 @@ class RateLimiter:
         self.sleep = sleep
         self._last: float | None = None
 
+    def next_delay(self) -> float:
+        """Seconds wait() would sleep right now (0 when a request may go immediately)."""
+        if self._last is None:
+            return 0.0
+        return max(0.0, self.min_interval - (self.clock() - self._last))
+
     def wait(self) -> None:
         now = self.clock()
         if self._last is not None:

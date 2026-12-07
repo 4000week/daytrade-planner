@@ -27,6 +27,26 @@ class ProviderDisabled(ProviderError):
     pass
 
 
+class Deadline:
+    """Overall time budget for a group of fetches (spec 5.1.1). `clock` is monotonic seconds
+    and injectable; nothing may start an attempt or a sleep that would end after `end`."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic):
+        self.clock = clock
+        self.seconds = max(0.0, float(seconds))
+        self.end = clock() + self.seconds
+
+    def remaining(self) -> float:
+        return self.end - self.clock()
+
+    def expired(self) -> bool:
+        return self.remaining() <= 0
+
+
+class DeadlineExceeded(ProviderError):
+    pass
+
+
 class HttpClient:
     def __init__(self, limiter: RateLimiter | None = None, session: requests.Session | None = None,
                  timeout: float = 30.0, max_attempts: int = 4, backoff: float = 3.0,
@@ -37,6 +57,7 @@ class HttpClient:
         self.max_attempts = max_attempts
         self.backoff = backoff
         self.sleep = sleep
+        self.deadline: Deadline | None = None   # set by the caller for a bounded batch of fetches
 
     def get_json(self, url: str, params: dict | None = None, headers: dict | None = None):
         err = None
@@ -45,10 +66,20 @@ class HttpClient:
         self.last_status = None
         self.last_body = ""
         for attempt in range(1, self.max_attempts + 1):
+            dl = self.deadline
+            if dl is not None:
+                delay = self.limiter.next_delay() if self.limiter else 0.0
+                if dl.remaining() <= delay:
+                    raise DeadlineExceeded(safe_error(f"GET {url.split('?')[0]} skipped: time budget used up", headers))
             if self.limiter:
                 self.limiter.wait()
+            timeout = self.timeout
+            if dl is not None:
+                timeout = min(timeout, dl.remaining())   # per-request timeout never outlives the budget
+                if timeout <= 0:
+                    raise DeadlineExceeded(safe_error(f"GET {url.split('?')[0]} skipped: time budget used up", headers))
             try:
-                r = self.session.get(url, params=params, headers=h, timeout=self.timeout)
+                r = self.session.get(url, params=params, headers=h, timeout=timeout)
                 self.last_status = r.status_code
                 if r.status_code == 200 and r.content.strip():
                     return r.json()
@@ -60,7 +91,10 @@ class HttpClient:
             except (requests.RequestException, ValueError) as exc:
                 err = f"{type(exc).__name__}: {exc}"
             if attempt < self.max_attempts:
-                self.sleep(self.backoff * (2 ** (attempt - 1)))
+                pause = self.backoff * (2 ** (attempt - 1))
+                if dl is not None and dl.remaining() <= pause:
+                    break   # a sleep that would end after the deadline: give up now
+                self.sleep(pause)
         raise ProviderError(safe_error(f"GET {url.split('?')[0]} failed: {err}", headers))
 
 

@@ -3,6 +3,7 @@ day-trade eligible list (TWTB4U), disposition / attention announcements, ex-righ
 industry codes. 2–3 s request spacing, retries with backoff, raw snapshots."""
 from __future__ import annotations
 
+import functools
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -48,6 +49,22 @@ def ymd(d: str) -> str:
     return d.replace("-", "")
 
 
+def forget_unusable(fn):
+    """A list fetcher that returns None got an unusable answer (wrong date, stat != OK, not yet
+    published). Evict what it fetched so an application-level retry asks the server again
+    instead of replaying the same cached answer (memory and raw_source_snapshot cache)."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        self._touched = []
+        result = fn(self, *args, **kwargs)
+        if result is None:
+            for key in self._touched:
+                self._mem.pop(key, None)
+                self._refetch.add(key)
+        return result
+    return wrapper
+
+
 class TwseProvider:
     name = "twse"
 
@@ -56,6 +73,8 @@ class TwseProvider:
         self.raw = raw          # object with get(provider, dataset, as_of) / put(...)
         self.today = today or datetime.now(cal.TAIPEI).date().isoformat()
         self._mem: dict = {}
+        self._refetch: set = set()   # keys whose cached answer was unusable: skip both caches once
+        self._touched: list = []
         self.errors: list[str] = []
 
     def is_enabled(self) -> bool:
@@ -64,14 +83,16 @@ class TwseProvider:
     # ------------------------------------------------------------ fetch + cache
     def _fetch(self, dataset: str, as_of: str, url: str, params: dict | None = None, cacheable: bool = True):
         key = (dataset, as_of)
+        self._touched.append(key)
         if key in self._mem:
             return self._mem[key]
-        if self.raw is not None and cacheable:
+        if self.raw is not None and cacheable and key not in self._refetch:
             hit = self.raw.get(self.name, dataset, as_of)
             if hit is not None:
                 self._mem[key] = hit
                 return hit
         data = self.http.get_json(url, params=params)
+        self._refetch.discard(key)
         if self.raw is not None:
             self.raw.put(self.name, dataset, as_of, data)
         self._mem[key] = data
@@ -145,6 +166,7 @@ class TwseProvider:
         return out
 
     # ------------------------------------------------------------ lists
+    @forget_unusable
     def daytrade_list(self, trade_date: str) -> tuple[set[str], set[str]] | None:
         """Day-trade eligible symbols for trade_date (TW-H1) and suspended set."""
         if trade_date >= self.today:
@@ -174,6 +196,7 @@ class TwseProvider:
                 return ok, susp
         return None
 
+    @forget_unusable
     def punish_set(self, trade_date: str) -> set[str] | None:
         """Stocks under disposition on trade_date (announced before trade_date)."""
         prev = cal.prev_trading_day("TW", trade_date).isoformat()
@@ -198,6 +221,7 @@ class TwseProvider:
                     out.add(str(row[i_sym]).strip())
         return out
 
+    @forget_unusable
     def notice_set(self, trade_date: str) -> set[str] | None:
         """Attention stocks announced on the previous trading day (d1)."""
         d1 = cal.prev_trading_day("TW", trade_date).isoformat()
@@ -212,6 +236,7 @@ class TwseProvider:
         i = f.index("證券代號")
         return {str(r[i]).strip() for r in data.get("data") or []}
 
+    @forget_unusable
     def exright_set(self, trade_date: str) -> set[str] | None:
         """Stocks going ex-rights/ex-dividend on trade_date."""
         if trade_date >= self.today:

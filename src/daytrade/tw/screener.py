@@ -48,7 +48,8 @@ def screen(inp: TwScreenInput, params: dict) -> TwScreenOutput:
                               ("注意股公告", inp.notice_set), ("除權息資料", inp.exright_set)) if v is None]
     if missing:
         alerts.append(Alert("critical", "DATA_MISSING_DAILY",
-                            f"台股盤前必要資料取不到：{'、'.join(missing)}；本日台股空手（不使用過期名單）。",
+                            f"台股盤前必要資料取不到：{'、'.join(missing)}；本日台股空手。"
+                            "注意股與除權息資料不沿用舊快照；當沖標的名單與處置股公告只在有前一交易日快照時才沿用，這次沒有可用快照。",
                             {"missing": missing}))
         return TwScreenOutput([], [], "DATA_MISSING_DAILY", alerts)
     if not inp.history:

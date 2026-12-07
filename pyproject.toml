@@ -28,4 +28,4 @@ daytrade = ["db/schema.sql"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-p no:cacheprovider --basetemp=data/pytest-tmp"
+addopts = "-p no:cacheprovider"

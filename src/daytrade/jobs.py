@@ -20,6 +20,7 @@ from daytrade.allocation import allocate
 from daytrade.db import store
 from daytrade.db.store import POOL_IDS, iso, transaction
 from daytrade.money import D, MARKET_CURRENCY, ratio_str, to_x100
+from daytrade.providers.base import Deadline
 from daytrade.notify import formatter, outbox
 from daytrade.tw import orders as tw_orders
 from daytrade.tw import screener as tw_screener
@@ -27,6 +28,21 @@ from daytrade.us import orders as us_orders
 from daytrade.us import screener as us_screener
 
 log = logging.getLogger("daytrade.jobs")
+
+# Time budget for TW prepare data fetching (spec 5.1.1 / 9.2). Everything the job fetches from TWSE
+# (requests, backoff sleeps, application-level retries) must end by min(start + budget, hard stop),
+# so lock (08:30-08:40) and notify_pre still finish before the 09:00 open. The job lease must outlive
+# the budget plus a margin for screening and DB writes, so a second run can never overlap.
+DEFAULT_LEASE_SECONDS = 900
+TW_PREPARE_MAX_BUDGET_SECONDS = 600
+TW_PREPARE_HARD_STOP = "08:50"     # Asia/Taipei: 10 minutes left for lock + notify_pre before 09:00
+LEASE_MARGIN_SECONDS = 300
+assert TW_PREPARE_MAX_BUDGET_SECONDS + LEASE_MARGIN_SECONDS <= DEFAULT_LEASE_SECONDS
+
+
+def tw_prepare_budget_seconds(trade_date: str, now: datetime) -> float:
+    hard = cal.local_dt("TW", trade_date, TW_PREPARE_HARD_STOP)
+    return max(0.0, min(float(TW_PREPARE_MAX_BUDGET_SECONDS), (hard - now).total_seconds()))
 
 JOB_TYPES = ("prepare", "lock", "notify_pre", "reconcile", "notify_post", "weekly")
 BAR_SOURCE_ZH = {"1m": "1 分 K", "5m": "5 分 K", "daily": "日線"}
@@ -44,12 +60,13 @@ class JobContext:
     db_path: str | None = None
     engine_check: bool = False
     backup: bool = True
+    monotonic: Callable[[], float] = _time.monotonic   # clock for the fetch time budget (injectable)
     previews: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- runner
 
-def run_job(ctx: JobContext, market: str, trade_date: str, job_type: str, lease_seconds: int = 900,
+def run_job(ctx: JobContext, market: str, trade_date: str, job_type: str, lease_seconds: int = DEFAULT_LEASE_SECONDS,
             force: bool = False) -> str:
     """Returns 'succeeded' | 'skipped' | 'done' | 'busy' | 'failed'.
     force=True (reconcile only): re-run a job already finished, e.g. after a rule change;
@@ -148,7 +165,8 @@ def job_prepare(ctx: JobContext, market: str, trade_date: str) -> str:
 def _screen_tw(ctx, trade_date, cutoff, params) -> dict:
     if ctx.engine_check:
         return _engine_candidates(ctx, "TW", trade_date, cutoff)
-    inp = ctx.data.tw_screen_input(trade_date, cutoff, params)
+    deadline = Deadline(tw_prepare_budget_seconds(trade_date, ctx.now()), clock=ctx.monotonic)
+    inp = ctx.data.tw_screen_input(trade_date, cutoff, params, deadline=deadline)
     outp = tw_screener.screen(inp, params)
     return {"candidates": outp.candidates, "picks": outp.picks, "empty_reason": outp.empty_reason,
             "alerts": outp.alerts}

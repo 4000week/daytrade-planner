@@ -14,7 +14,7 @@ from daytrade import config as cfg
 from daytrade.db import store
 from daytrade.money import D
 from daytrade.providers.alpaca import AlpacaDataProvider, SipUnavailable
-from daytrade.providers.base import ProviderError, bars_before, daily_before
+from daytrade.providers.base import Deadline, ProviderError, bars_before, daily_before
 from daytrade.providers.finnhub import FinnhubProvider
 from daytrade.providers.fugle import FugleProvider
 from daytrade.providers.twse import TwseProvider
@@ -35,6 +35,11 @@ TW_PREMARKET_DATASET_ZH = {
     "notice": "注意股公告",
     "exright": "除權息資料",
 }
+# Snapshot reuse rules (spec 5.1.1): history needs the previous close; daytrade / punish lists may
+# be reused only when the snapshot belongs to the immediately previous trading day; notice and
+# exright are never reused (yesterday's announcement means something else today).
+TW_SNAPSHOT_LIST_DATASETS = ("daytrade", "punish")
+TW_NO_SNAPSHOT_DATASETS = ("notice", "exright")
 
 
 def format_snapshot_time(fetched_at: str) -> str:
@@ -90,6 +95,7 @@ class LiveMarketData:
                  sleep: Callable[[float], None] = time.sleep):
         self.now_fn = now_fn or (lambda: datetime.now(cal.TAIPEI))
         self.sleep = sleep
+        self.deadline: Deadline | None = None
         raw = RawCache(conn, self.now_fn) if conn is not None else None
         self.cache = raw
         self.twse = twse or TwseProvider(raw=raw, today=today)
@@ -107,27 +113,42 @@ class LiveMarketData:
 
     # ------------------------------------------------------------ TW
     def _snapshot_usable(self, dataset: str, trade_date: str, snap: dict) -> bool:
-        if dataset != "history":
-            return True
-        if snap["as_of"] == trade_date:
-            return True
-        used = (snap.get("payload") or {}).get("used") or []
-        return bool(used) and used[0] == cal.prev_trading_day("TW", trade_date).isoformat()
+        """The only gate for reusing a snapshot (see TW_SNAPSHOT_LIST_DATASETS)."""
+        if dataset in TW_NO_SNAPSHOT_DATASETS:
+            return False
+        prev = cal.prev_trading_day("TW", trade_date).isoformat()
+        if dataset == "history":
+            if snap["as_of"] == trade_date:
+                return True
+            used = (snap.get("payload") or {}).get("used") or []
+            return bool(used) and used[0] == prev
+        if dataset in TW_SNAPSHOT_LIST_DATASETS:
+            return snap["as_of"] == prev
+        return False
 
     def _required_tw(self, dataset: str, trade_date: str, fetch, pack, unpack, stale: list):
-        """Retry a required TW premarket dataset, then fall back to the last-good snapshot."""
+        """Retry a required TW premarket dataset within the time budget, then fall back to the
+        last-good snapshot when the dataset allows it."""
+        dl = self.deadline
         for attempt in range(1, TW_PREMARKET_RETRY_ATTEMPTS + 1):
+            if dl is not None and dl.expired():
+                break
             try:
                 result = fetch()
             except ProviderError as exc:
                 self.log.append(f"{dataset}: {exc}")
                 result = None
             if result is not None:
-                if self.cache is not None:
+                if self.cache is not None and dataset not in TW_NO_SNAPSHOT_DATASETS:
                     self.cache.put(TW_PREMARKET_PROVIDER, dataset, trade_date, pack(result))
                 return result
             if attempt < TW_PREMARKET_RETRY_ATTEMPTS:
-                self.sleep(TW_PREMARKET_RETRY_BACKOFFS[attempt - 1])
+                pause = TW_PREMARKET_RETRY_BACKOFFS[attempt - 1]
+                if dl is not None and dl.remaining() <= pause:
+                    break   # no sleep that would end after the deadline: use the fallback now
+                self.sleep(pause)
+        if dataset in TW_NO_SNAPSHOT_DATASETS:
+            return None
         snap = None if self.cache is None else self.cache.get_latest(TW_PREMARKET_PROVIDER, dataset)
         if snap is None or not self._snapshot_usable(dataset, trade_date, snap):
             return None
@@ -140,7 +161,22 @@ class LiveMarketData:
                       "fetched_at": snap["fetched_at"], "as_of": snap["as_of"]})
         return value
 
-    def tw_screen_input(self, trade_date: str, cutoff: datetime, params: dict) -> TwScreenInput:
+    def tw_screen_input(self, trade_date: str, cutoff: datetime, params: dict,
+                        deadline: Deadline | None = None) -> TwScreenInput:
+        """deadline: overall budget for every TWSE request, retry and sleep in this call
+        (None = unbounded, only for tools and tests)."""
+        http = getattr(self.twse, "http", None)
+        self.deadline = deadline
+        if http is not None:
+            http.deadline = deadline
+        try:
+            return self._tw_screen_input(trade_date, cutoff, params)
+        finally:
+            self.deadline = None
+            if http is not None:
+                http.deadline = None
+
+    def _tw_screen_input(self, trade_date: str, cutoff: datetime, params: dict) -> TwScreenInput:
         def safe(fn, label):
             try:
                 return fn()
@@ -195,11 +231,12 @@ class LiveMarketData:
             if r is not None:
                 t86[d] = r
         source_alerts: list[Alert] = []
-        if stale:
+        if stale and None not in (dt, punish, notice, exright):   # a day that goes empty uses no snapshot
             parts = [f"{item['label']}（快照時間：{format_snapshot_time(item['fetched_at'])}）" for item in stale]
             source_alerts.append(Alert(
                 "critical", DATA_STALE_SNAPSHOT,
-                "台股盤前必要資料改用最近一次成功快照，資料可能過期：" + "、".join(parts) + "。請人工確認。",
+                "台股盤前必要資料改用先前成功取得的快照，資料可能過期：" + "、".join(parts)
+                + "。注意股與除權息資料不沿用快照，本次已取得最新資料。請人工確認。",
                 {"stale": stale}))
         return TwScreenInput(
             trade_date=trade_date, history=hist, names=names,

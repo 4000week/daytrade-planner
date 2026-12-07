@@ -25,7 +25,8 @@ class FakeData:
     def tw_volume_reference(self, s, d):
         return self.volume_refs.get((s, d))
 
-    def tw_screen_input(self, d, cutoff, params):
+    def tw_screen_input(self, d, cutoff, params, deadline=None):
+        self.deadlines = getattr(self, 'deadlines', []) + [deadline]
         self.cutoffs.append(("TW", d, cutoff))
         return self.tw[d]
 
