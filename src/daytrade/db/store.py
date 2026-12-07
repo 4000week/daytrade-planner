@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from daytrade import config as cfg
@@ -132,6 +134,113 @@ def active_config(conn, market: str, trade_date: str) -> tuple[int, dict]:
     params = cfg.loads(row["params_json"])
     cfg.validate(params)
     return int(row["config_version"]), params
+
+
+def _market_key(market: str) -> str:
+    return "tw" if market == "TW" else "us"
+
+
+def normalize_multiplier(value) -> str:
+    """Return a decimal string; rejects values that are not a finite number > 1."""
+    try:
+        d = Decimal(str(value).strip())
+    except Exception as exc:
+        raise cfg.ConfigError(f"invalid target_multiplier: {value!r}") from exc
+    if not d.is_finite() or d <= 1:
+        raise cfg.ConfigError("target_multiplier must be a number greater than 1")
+    return format(d, "f")
+
+
+def _multiplier_pct_label(mul: str) -> str:
+    pct = (Decimal(mul) - 1) * 100
+    if pct == pct.to_integral_value():
+        return f"+{int(pct)}%"
+    return f"+{pct.normalize()}%"
+
+
+def bump_target_multiplier(conn: sqlite3.Connection, multiplier, now: datetime, *,
+                           markets: tuple[str, ...] = ("TW", "US"), dry_run: bool = True,
+                           approved_by: str = "中肯", change_reason: str | None = None,
+                           backup_path: str | Path | None = None) -> list[dict]:
+    """Insert a new strategy_config version per market with only target_multiplier changed.
+
+    Copies every other parameter from the version that would be active on the next
+    trading day. effective_from is that next trading day (each market's calendar,
+    relative to `now`). Already-locked orders and historical fills are not touched.
+    If that next day already uses the requested multiplier, the market is left
+    unchanged (safe to run twice). dry_run=True writes nothing.
+    """
+    from daytrade import calendar as cal
+
+    mul = normalize_multiplier(multiplier)
+    reason = change_reason or f"停利改為 {_multiplier_pct_label(mul)}"
+    cal.load_overrides_from_db(conn)
+    planned: list[dict] = []
+    for market in markets:
+        if market not in ("TW", "US"):
+            raise cfg.ConfigError(f"unknown market {market}")
+        today = cal.market_today(market, now)
+        eff = cal.next_trading_day(market, today)
+        eff_s = eff.isoformat()
+        close_s = (eff - timedelta(days=1)).isoformat()
+        ver, params = active_config(conn, market, eff_s)
+        key = _market_key(market)
+        current = normalize_multiplier(params[key]["target_multiplier"])
+        row = {
+            "market": market,
+            "action": "unchanged",
+            "config_version": ver,
+            "previous_version": ver,
+            "effective_from": eff_s,
+            "previous_effective_to": close_s,
+            "previous_multiplier": current,
+            "target_multiplier": mul,
+            "written": False,
+        }
+        if Decimal(current) == Decimal(mul):
+            planned.append(row)
+            continue
+        new_params = copy.deepcopy(params)
+        new_params[key]["target_multiplier"] = mul
+        cfg.validate(new_params)
+        row["action"] = "insert"
+        row["params"] = new_params
+        planned.append(row)
+
+    next_ver = int(conn.execute("SELECT COALESCE(MAX(config_version), 0) FROM strategy_config").fetchone()[0])
+    for row in planned:
+        if row["action"] == "insert":
+            next_ver += 1
+            row["config_version"] = next_ver
+
+    if dry_run or not any(r["action"] == "insert" for r in planned):
+        return [{k: v for k, v in r.items() if k != "params"} for r in planned]
+
+    now_s = iso(now)
+    if backup_path is not None:
+        backup_db(conn, backup_path, now=now)
+    with transaction(conn):
+        for row in planned:
+            if row["action"] != "insert":
+                continue
+            prev = row["previous_version"]
+            conn.execute(
+                "UPDATE strategy_config SET effective_to=?, updated_at=? WHERE config_version=? AND market=?"
+                " AND (effective_to IS NULL OR effective_to>=?)",
+                (row["previous_effective_to"], now_s, prev, row["market"], row["effective_from"]))
+            conn.execute(
+                "INSERT INTO strategy_config (config_version, market, params_json, effective_from, effective_to,"
+                " approved_by, change_reason, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (row["config_version"], row["market"], cfg.dumps(row["params"]), row["effective_from"], None,
+                 approved_by, reason, now_s, now_s))
+            audit(conn, "strategy_config", f"{row['market']}:{row['config_version']}", "insert",
+                  {"config_version": prev, "target_multiplier": row["previous_multiplier"]},
+                  {"config_version": row["config_version"], "effective_from": row["effective_from"],
+                   "target_multiplier": mul, "change_reason": reason},
+                  approved_by, reason, now)
+            row["written"] = True
+    return [{k: v for k, v in r.items() if k != "params"} for r in planned]
+
 
 
 def get_pool(conn, market: str) -> sqlite3.Row:
