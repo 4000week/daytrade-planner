@@ -27,6 +27,7 @@ class TwScreenInput:
     groups: dict[str, str] | None = None        # symbol -> TWSE industry code
     t86: dict[str, dict[str, tuple[int, int]]] | None = None  # date -> symbol -> (foreign, trust)
     t86_dates: list[str] = field(default_factory=list)        # d1..d3
+    source_alerts: list[Alert] = field(default_factory=list)  # data-layer alerts to keep
 
 
 @dataclass
@@ -42,7 +43,7 @@ def is_ordinary_share(symbol: str, name: str | None) -> bool:
 
 
 def screen(inp: TwScreenInput, params: dict) -> TwScreenOutput:
-    alerts: list[Alert] = []
+    alerts: list[Alert] = list(inp.source_alerts)
     missing = [n for n, v in (("當沖標的名單", inp.daytrade_set), ("處置股公告", inp.punish_set),
                               ("注意股公告", inp.notice_set), ("除權息資料", inp.exright_set)) if v is None]
     if missing:

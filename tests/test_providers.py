@@ -74,10 +74,12 @@ def test_twse_missing_is_none_not_exception():
 
 def test_service_degrades_when_twse_fails():
     p = TwseProvider(http=FakeHttp({}), today="2026-12-10")
+    slept = []
     svc = LiveMarketData(twse=p, yfp=object(), fugle=FugleProvider(""), finnhub=FinnhubProvider(""),
-                         alpaca=AlpacaDataProvider("", ""))
+                         alpaca=AlpacaDataProvider("", ""), sleep=slept.append)
     inp = svc.tw_screen_input("2026-12-03", cal.local_dt("TW", "2026-12-03", "08:30"), {})
     assert inp.daytrade_set is None and inp.history == {}
+    assert slept == [5.0, 15.0]  # 3 history attempts, no snapshot, early return
 
 
 def test_lookahead_guards():

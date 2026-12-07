@@ -1,8 +1,8 @@
 # 操作規格：從觸發到推播
 
-- **文件版本**：v1.0.1
+- **文件版本**：v1.0.2
 - **建立日期**：2026-12-07（Asia/Taipei）
-- **修訂紀錄**：v1.0.0 初稿 → v1.0.1（2026-12-07）依 Code Reviewer 意見，對照程式修正對帳支路、週報查證方式、推播重試與待覆核後的掛單行為，並補上選股參數來源、美股半日市與嚴重警示的查法。
+- **修訂紀錄**：v1.0.0 初稿 → v1.0.1（2026-12-07）依 Code Reviewer 意見，對照程式修正對帳支路、週報查證方式、推播重試與待覆核後的掛單行為，並補上選股參數來源、美股半日市與嚴重警示的查法。 → v1.0.2（2026-12-08）補上台股盤前必要資料的重試、最近一次成功快照備援，以及 `DATA_STALE_SNAPSHOT` 嚴重警示的查法與回報。
 - **撰寫**：Engineering Lead
 - **性質**：只描述實際怎麼觸發、誰做哪一步、失敗時怎麼處理；不改策略參數，也不取代 `spec.md` 第 9 章的排程定義。
 - **來源**（以實際檔案為準；程式與 `routines.md` 矛盾時，操作步驟以程式為準，並在正文標出矛盾）：
@@ -44,7 +44,7 @@
 2. 【Bot】先確認台股情報員「今天這個台股交易日」的報告已到。判斷順序：先看檔案 `data/intel/TW-YYYY-MM-DD.txt`（日期為台股當地今天）是否存在且內容是當天報告；沒有檔案再嘗試讀情報員或本 Bot 主對話裡，情報員當天傳來的完整報告。不要拿舊日期的報告湊。
 3. 【Bot】若當天報告確認不到：當日空手，不要跑下面的選股、鎖定與盤前推播。在本機紀錄註明原因。若是因為排程讀不到對話、也還沒有約定檔案，第一次發生時把這個限制交給經理 Bot，之後同樣情況保持靜默。當天不會有盤前推播；稍後的盤後對帳會走出第 1.3 節「交易日沒有 `pool_daily`」的支路。
 4. 【程式】若確認報告已到，依序執行（不要加 `--dry-run`，也不必加 `--date`）：
-   - `.venv/bin/python -m daytrade run-job --market TW --job prepare`（`jobs.job_prepare`：非交易日或資金池尚未起算則 `skipped`；抓資料、寫入當日候選池與警示）
+   - `.venv/bin/python -m daytrade run-job --market TW --job prepare`（`jobs.job_prepare`：非交易日或資金池尚未起算則 `skipped`；抓資料、寫入當日候選池與警示）。台股必要資料（日線、當沖標的名單、處置股、注意股、除權息）取不到時，程式會先對每個資料集重試：最多 3 次（含首次），失敗後等待 5 秒、15 秒再試（此為資料層重試，另加在證交所每次請求既有的最多 5 次退避之上）。3 次仍失敗且有最近一次成功快照時，沿用快照繼續選股，並寫入嚴重警示 `DATA_STALE_SNAPSHOT`（文案含快照時間，標「台北」）；沒有可用快照才空手並寫入 `DATA_MISSING_DAILY`。法人買賣超與產業別仍走既有降級，不套用快照備援。查法見第 1.6 節。
    - `.venv/bin/python -m daytrade run-job --market TW --job lock`（`jobs.job_lock`：已鎖定則不再改單；前一交易日未結算則本日空手並發 `PREV_UNSETTLED`；沒有盤前候選池則 `LOCK_FAILED` 空手；否則計算並鎖定掛單，把盤前或空手訊息放入外送匣）
    - `.venv/bin/python -m daytrade run-job --market TW --job notify_pre`（`jobs.job_notify_pre` → `_dispatch_day`：送出當日仍為 `pending` 的 `pre_market`、`no_trade` 與相關警示）
 5. 【Bot】每一步先看畫面那一行狀態 JSON 與結束碼。休市或狀態為 `skipped`、`done`：視為略過，保持靜默。三步都成功時，還要依第 1.6 節查警示表與外送匣，確認沒有未處理的嚴重警示、且該送的推播狀態為 `sent`，才保持靜默。
@@ -115,7 +115,7 @@
 
 CLI 目前沒有列出警示的指令（只有 `resolve-alert`）。Bot 應查資料庫（預設 `data/daytrade.sqlite3`）或本機紀錄 `logs/daytrade.log`（路徑可用環境變數 `DAYTRADE_LOG_DIR` 更改）：
 
-- **有沒有嚴重警示：** 查 `alert` 表，條件為該市場與交易日、`resolved_at IS NULL`，看 `severity` 是否為 `critical`（必要時一併看 `warning`）。也可讀 `logs/daytrade.log` 裡 `event` 為 `alert` 的列。`routines.md` 與舊版操作規格都要求「沒有嚴重警示」，但沒說從哪裡看；以本節為準。
+- **有沒有嚴重警示：** 查 `alert` 表，條件為該市場與交易日、`resolved_at IS NULL`，看 `severity` 是否為 `critical`（必要時一併看 `warning`）。也可讀 `logs/daytrade.log` 裡 `event` 為 `alert` 的列。`routines.md` 與舊版操作規格都要求「沒有嚴重警示」，但沒說從哪裡看；以本節為準。 若出現 `DATA_STALE_SNAPSHOT`，代表當日選股已改用過期快照，訊息與 `context_json` 會列出各資料集的快照時間；外送匣對應列的 `dedupe_key` 以 `alert:` 開頭。這仍是未處理的嚴重警示，處理方式見第 3.5 節。
 - **推播有沒有送出：** 查 `notification_outbox` 的 `status`、`last_error`、`payload_json`。`sent` 才是已送出；`pending` 或 `failed` 都不是。工作狀態為 `succeeded` 不能代替這一查。
 - **週報摘要與是否有可報內容：** 從 `strategy_stats_daily` 取累計交易日數（`days_elapsed`）、空手天數（`no_trade_days`）、`gate_status` 與 `gate_detail_json`；從當週一至週六的 `pool_daily` 加總 `net_pnl_x100`、取最近一筆有值的 `equity_close_x100`。週報全文在外送匣鍵 `ALL:{週一}～{週六}:weekly` 的 `payload_json`。工作狀態看 `job_run`。
 
@@ -151,6 +151,7 @@ CLI 目前沒有列出警示的指令（只有 `resolve-alert`）。Bot 應查�
 
 【程式】本身不會依 `scheduler.py` 的 `RETRY_UNTIL` 自動重試整份工作（該表未被引用）。實際的程式行為是：
 
+- 台股 `prepare` 抓必要資料時，會在工作內部對每個必要資料集做最多 3 次嘗試（含首次），失敗後等待 5 秒、15 秒再試。這不是重跑整份 job。仍失敗時的快照備援與警示見第 1.2 節。
 - `jobs.run_job` 捕捉例外、寫入 `failed` 與遮蔽後的錯誤、回傳 `failed`，不會讓呼叫端崩潰。若失敗的是 `lock`，另外發出 `LOCK_FAILED` 嚴重警示。
 - 同一工作已成功或已略過再次執行時，因冪等鍵回 `done`，不會重做（`store.acquire_job`：狀態為 `succeeded` 或 `skipped` 且未加 `force`）。租約還在則回 `busy`。先前狀態為 `failed` 時可以重新取得租約。
 - Telegram 送出時，`telegram.TelegramNotifier._post_with_retry` 會對單則訊息做有限次數的指數退避重試；若屬永久錯誤（例如 HTTP 400／403）則不再重試。
@@ -194,6 +195,7 @@ CLI 目前沒有列出警示的指令（只有 `resolve-alert`）。Bot 應查�
 只有需要使用者決定、或草稿明文要求轉達的事，才用 WakeParent 帶到「當沖每天賺一萬」與使用者的聊天室，再交給經理 Bot Tony Stark：
 
 - 待覆核訂單與原因（見 3.4）。
+- 台股盤前出現 `DATA_STALE_SNAPSHOT`：當日已用過期快照繼續選股，把警示全文（含快照時間）交給經理 Bot 告知使用者。
 - 因排程讀不到情報員對話、也還沒有約定檔案，而第一次判定報告沒到、當日空手：把這個限制交給經理 Bot；之後同樣情況保持靜默。
 - 週報已送出時的關鍵摘要（這是例行回報，不是異常；摘要來源見第 1.6 節）。若已到影子試跑滿 5 個交易日、或第 20 個交易日的資料品質檢視節點，而需要使用者決定下一步，也一併帶去。
 - 推播因設定缺失而被阻斷，且依第 3.3 節補送後仍無法送出、需要使用者補設定時。
