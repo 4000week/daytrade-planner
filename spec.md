@@ -6,6 +6,7 @@
 - **撰寫**：Engineering Lead
 - **輸入來源**：`input-feasibility.md`、`input-tw-rules.md`、`input-us-rules.md`、`input-tw-scoring.md`
 - **姊妹文件**：`plan.md`（目標、分工、驗證門檻、路線圖）
+- **操作規格**：實際從觸發到推播的流程、分工與例外處理見 `docs/operations-spec.md`。
 - **本階段狀態**：Phase 1 實作中（私有 repo `4000week/daytrade-planner`）；不接券商下單 API、不啟用正式排程、不發真推播、不動原有台／美股波段排程。
 
 ---
