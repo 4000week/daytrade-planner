@@ -1,0 +1,31 @@
+name: 實測 Cloudflare 運算時間
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: probe-cpu
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    defaults:
+      run:
+        working-directory: signal/probes/worker-cpu
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 部署測試 Worker
+        run: npx --yes wrangler@4.176.2 deploy
+      - name: 收集約 60 次執行紀錄（排程生效最多要 15 分鐘）
+        run: timeout 80m npx --yes wrangler@4.176.2 tail daytrade-signal-cpu-probe --format json > tail.txt || true
+      - name: 判定
+        run: node measure.ts tail.txt
+      - name: 刪除測試 Worker
+        if: always()
+        run: npx --yes wrangler@4.176.2 delete --name daytrade-signal-cpu-probe --force

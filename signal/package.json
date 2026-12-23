@@ -1,0 +1,16 @@
+{
+  "name": "daytrade-signal",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test probes/*.test.ts",
+    "probe:fugle": "node probes/fugle-depth.ts",
+    "probe:twse": "node probes/twse-reach.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.1.2"
+  }
+}
