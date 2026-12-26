@@ -4,10 +4,6 @@ on:
   push:
     branches: [main]
     paths: [signal/probes/twse-reach.ts, .github/workflows/probe-twse.yml]
-  schedule: # UTC；對應台北時間平日 05:37、07:07、07:37，實測結束後移除
-    - cron: "37 21 * * 0-4"
-    - cron: "7 23 * * 0-4"
-    - cron: "37 23 * * 0-4"
 permissions:
   contents: read
 jobs:
